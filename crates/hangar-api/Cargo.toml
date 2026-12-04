@@ -1,0 +1,57 @@
+[package]
+name = "hangar-api"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+default = ["core"]
+core = []
+local_intelligence = ["dep:hangar-intelligence"]
+mutation = ["dep:hangar-mutation", "dep:toml_edit", "hangar-db/mutation", "hangar-mutation/mutation", "hangar-security/mutation"]
+agent_automation = ["mutation", "dep:hangar-intelligence", "dep:hangar-agent", "dep:hangar-appconfig", "dep:hangar-credentials", "hangar-agent/agent_automation", "hangar-core/agent_automation", "hangar-db/agent_automation", "hangar-security/agent_automation"]
+online_ai = ["agent_automation", "dep:hangar-ai"]
+# Authoritative-package-only subprocess harness. It reverses the production
+# dependency direction solely for an isolated debug test. Every hook is also
+# behind `debug_assertions`, so this feature is inert in optimized builds.
+synthetic_cli_e2e = ["agent_automation", "dep:code-hangar-cli", "code-hangar-cli/synthetic-e2e"]
+
+[dependencies]
+blake3.workspace = true
+chrono.workspace = true
+code-hangar-cli = { path = "../../apps/cli", optional = true }
+hangar-accounting = { path = "../hangar-accounting" }
+hangar-agent = { path = "../hangar-agent", optional = true, default-features = false }
+hangar-ai = { path = "../hangar-ai", optional = true }
+hangar-appconfig = { path = "../hangar-appconfig", optional = true }
+hangar-core = { path = "../hangar-core" }
+hangar-credentials = { path = "../hangar-credentials", optional = true }
+hangar-mutation = { path = "../hangar-mutation", optional = true }
+hangar-db = { path = "../hangar-db" }
+hangar-discovery = { path = "../hangar-discovery" }
+hangar-fs = { path = "../hangar-fs" }
+hangar-jobs = { path = "../hangar-jobs" }
+hangar-intelligence = { path = "../hangar-intelligence", optional = true }
+hangar-plan = { path = "../hangar-plan" }
+hangar-protect = { path = "../hangar-protect" }
+hangar-security = { path = "../hangar-security" }
+pulldown-cmark.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+# preserve_order keeps `.claude.json` / config key order stable on a surgical edit (minimal
+# diff, and never reorders the live file the running Claude is reading).
+serde_json = { workspace = true, features = ["preserve_order"] }
+toml_edit = { version = "0.22", optional = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+hangar-test-fixtures = { path = "../hangar-test-fixtures", features = ["credential-vault"] }
+tempfile.workspace = true
+
+[[bin]]
+name = "code-hangar-synthetic-e2e-child"
+path = "src/bin/code-hangar-synthetic-e2e-child.rs"
+required-features = ["synthetic_cli_e2e"]
+test = false
+bench = false

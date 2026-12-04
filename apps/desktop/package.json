@@ -1,0 +1,50 @@
+{
+  "name": "@codehangar/desktop",
+  "version": "0.1.3",
+  "private": true,
+  "license": "Apache-2.0",
+  "author": "JC-OM",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jcomlabs/code-hangar.git",
+    "directory": "apps/desktop"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --configLoader runner",
+    "dev:connector": "vite --host 127.0.0.1 --mode connector --configLoader runner",
+    "build": "npm run build:local",
+    "build:local": "tsc --noEmit && vite build --mode offline --configLoader runner && node ../../scripts/check-frontend-edition.mjs local",
+    "build:connector": "tsc --noEmit && vite build --mode connector --configLoader runner && node ../../scripts/check-frontend-edition.mjs connector",
+    "lint": "tsc --noEmit && eslint src",
+    "test": "vitest --configLoader runner",
+    "tauri:dev": "tauri dev",
+    "tauri:dev:mutation": "tauri dev --features mutation",
+    "tauri:build": "tauri build",
+    "tauri:build:mutation": "pwsh.exe -NoProfile -ExecutionPolicy Bypass -File ..\\..\\scripts\\package-local.ps1",
+    "build:connected-server": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ..\\..\\scripts\\build-connected-app-server.ps1",
+    "tauri:build:agent": "pwsh.exe -NoProfile -ExecutionPolicy Bypass -File ..\\..\\scripts\\package-connector.ps1",
+    "package:local": "pwsh.exe -NoProfile -ExecutionPolicy Bypass -File ..\\..\\scripts\\package-local.ps1",
+    "package:base": "npm run package:local",
+    "package:connector": "pwsh.exe -NoProfile -ExecutionPolicy Bypass -File ..\\..\\scripts\\package-connector.ps1"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.11.1",
+    "@tauri-apps/plugin-dialog": "^2.7.3",
+    "lucide-react": "^1.47.0",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@typescript-eslint/parser": "^8.62.0",
+    "@vitejs/plugin-react": "^5.2.0",
+    "eslint": "^10.11.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "typescript": "^5.6.3",
+    "vite": "8.1.6",
+    "vitest": "^4.1.7"
+  }
+}

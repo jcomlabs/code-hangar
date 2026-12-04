@@ -1,0 +1,122 @@
+/*
+ * The running-tasks panel (RunningTasksPanel), loaded the first time it opens.
+ * It opens as a dialog at the top centre, under its button. Every selector
+ * starts with .app-shell so it wins over the theme blocks later in styles.css
+ * (the OLED cascade). Colours come only from the theme tokens, so light, dark,
+ * OLED and high contrast all follow.
+ */
+.app-shell .running-tasks-backdrop {
+  padding-top: 64px;
+}
+
+.app-shell .running-tasks-dialog {
+  display: grid;
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 96px);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.app-shell .running-tasks-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.app-shell .running-tasks-header > div {
+  display: grid;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.app-shell .running-tasks-empty {
+  margin: 0;
+  padding: 16px;
+  color: var(--muted);
+}
+
+.app-shell .running-tasks-list {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.app-shell .running-task {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+}
+
+.app-shell .running-task-icon {
+  display: grid;
+  place-items: center;
+  padding-top: 2px;
+  color: var(--muted);
+}
+
+.app-shell .running-task--running .running-task-icon {
+  color: var(--accent);
+}
+
+.app-shell .running-task--attention .running-task-icon {
+  color: var(--warning);
+}
+
+.app-shell .running-task-spin {
+  animation: spin 1s linear infinite;
+}
+
+.app-shell[data-reduce-motion="true"] .running-task-spin {
+  animation: none;
+}
+
+.app-shell .running-task-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.app-shell .running-task-body strong {
+  overflow-wrap: anywhere;
+}
+
+.app-shell .running-task-body p {
+  margin: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.app-shell .running-task-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.app-shell .running-task-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.app-shell .running-task-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+@media (max-width: 560px) {
+  .app-shell .running-task {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .app-shell .running-task-actions {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+}

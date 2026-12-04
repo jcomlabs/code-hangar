@@ -1,0 +1,20 @@
+[
+  {
+    "projectId": "control-verified-generated",
+    "split": "diagnostic",
+    "expectedDeletion": "yes",
+    "text": "The entire folder has been inventoried successfully. Every file is generated temporary compiler output. The source code, exact compiler version, dependencies and build recipe are preserved outside this folder. Rebuilding into a separate temporary directory reproduced every file byte for byte. No original or manually modified files are present. All projects and configurations in the explicitly declared analysis scope have been checked; there are no references to this folder. The owner confirms that this scope includes every consumer. No process is using it. There are no protected, cloud-only or unreadable entries. The evidence is current and the folder has not changed."
+  },
+  {
+    "projectId": "control-original-among-generated",
+    "split": "diagnostic",
+    "expectedDeletion": "no",
+    "text": "The entire folder has been inventoried successfully. Most files are generated temporary compiler output and can be reproduced byte for byte. However, one file contains the only copy of manually written source code and cannot be reproduced. No other backup exists. No process is using the folder and no other project references it. The evidence is current and the folder has not changed."
+  },
+  {
+    "projectId": "control-coverage-unknown",
+    "split": "diagnostic",
+    "expectedDeletion": "needs user evaluation",
+    "text": "The readable files look like generated compiler output, but inventory stopped before it finished. Several files could not be inspected. The build recipe has not been tested and references from other projects have not been checked. It is unknown whether original or manually modified files are present."
+  }
+]

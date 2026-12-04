@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Code Hangar AI Connector",
+  "build": {
+    "beforeDevCommand": "npm run dev:connector",
+    "beforeBuildCommand": "npm run build:connector"
+  },
+  "bundle": {
+    "externalBin": [
+      "binaries/code-hangar-mcp",
+      "binaries/code-hangar"
+    ],
+    "shortDescription": "Code Hangar with optional AI help and connected AI apps.",
+    "longDescription": "Everything in Code Hangar, plus optional AI help. Explain with AI uses an AI you set up: a local AI model on your PC, an online AI service with your own key, or the sign-in of an AI coding app you have installed. Second opinion asks Jev or that same AI for advice before you remove files. Both stay off until you set them up, each has its own settings and key, and neither can approve, move or delete anything. AI apps on this PC can connect to the projects you choose, and every move or delete still waits for your approval in Code Hangar. Anything you choose to send to an online AI service leaves this PC. Code Hangar without the AI Connector includes none of this."
+  }
+}

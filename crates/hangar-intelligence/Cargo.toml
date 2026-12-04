@@ -1,0 +1,27 @@
+[package]
+name = "hangar-intelligence"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+default = []
+onnx = ["dep:ort", "dep:tokenizers"]
+
+[dependencies]
+blake3.workspace = true
+hangar-fs = { path = "../hangar-fs" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile.workspace = true
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+ort = { version = "=2.0.0-rc.13", optional = true, default-features = false, features = ["std", "load-dynamic", "api-27"] }
+tokenizers = { version = "=0.23.2", optional = true, default-features = false, features = ["fancy-regex"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[example]]
+name = "qualify"
+required-features = ["onnx"]

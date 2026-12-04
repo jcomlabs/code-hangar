@@ -1,0 +1,46 @@
+# Publication and privacy gates execute code from the proposed tree. Require the
+# repository owner to review every change that can weaken those gates before a
+# protected branch accepts it.
+/.github/workflows/** @JigSawPT
+/.github/CODEOWNERS @JigSawPT
+/package.json @JigSawPT
+/package-lock.json @JigSawPT
+/Cargo.lock @JigSawPT
+/.githooks/** @JigSawPT
+/scripts/** @JigSawPT
+/scripts/*audit* @JigSawPT
+/scripts/secret-scan*.mjs @JigSawPT
+/scripts/check-no-*.mjs @JigSawPT
+/scripts/pre-push-publication-guard.mjs @JigSawPT
+/scripts/install-publication-guard.ps1 @JigSawPT
+/scripts/publication-reviewed-*.mjs @JigSawPT
+/scripts/release-git.ps1 @JigSawPT
+/scripts/package-*.ps1 @JigSawPT
+/scripts/packaging-*.ps1 @JigSawPT
+/scripts/packaging-*.mjs @JigSawPT
+/scripts/checksums.ps1 @JigSawPT
+/scripts/sandbox-lifecycle*.ps1 @JigSawPT
+/scripts/qa-native-ui*.ps1 @JigSawPT
+/scripts/new-release-identity-manifest.ps1 @JigSawPT
+/scripts/release-inputs/ @JigSawPT
+/RELEASE_CHECKLIST.md @JigSawPT
+/docs/PACKAGING.md @JigSawPT
+/docs/PUBLICATION_CHECKLIST.md @JigSawPT
+/docs/RELEASE_NOTES.md @JigSawPT
+
+# The rest of the supply chain the threat model depends on. These were missing, so a pull request
+# could have weakened the offline installer mode, the connected-app dispatch or the uninstaller
+# hook without the owner's review (adversarial review, 4 Oct 2026).
+/Cargo.toml @JigSawPT
+/crates/** @JigSawPT
+/apps/mcp-server/** @JigSawPT
+/apps/desktop/src-tauri/tauri.conf.json @JigSawPT
+/apps/desktop/src-tauri/tauri.*.json @JigSawPT
+/apps/desktop/src-tauri/Cargo.toml @JigSawPT
+/apps/desktop/src-tauri/windows/** @JigSawPT
+/apps/desktop/src-tauri/src/native_*.rs @JigSawPT
+/apps/desktop/src-tauri/src/key_commands.rs @JigSawPT
+/apps/desktop/src-tauri/src/shell_open.rs @JigSawPT
+/apps/desktop/src-tauri/src/windows_shell.rs @JigSawPT
+/SECURITY_INVARIANTS.md @JigSawPT
+/AGENTS.md @JigSawPT

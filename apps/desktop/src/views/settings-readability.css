@@ -1,0 +1,108 @@
+/* Settings explanations must grow with the selected UI text size. Keep these
+   tokens local to Settings: document reading has its own independent scale. */
+.app-shell { --settings-text-size: 13px; }
+.app-shell[data-font-size="compact"] { --settings-text-size: 12px; }
+.app-shell[data-font-size="large"] { --settings-text-size: 15px; }
+.app-shell[data-font-size="xlarge"] { --settings-text-size: 17px; }
+
+.app-shell .workspace-settings > .right-pane {
+  --settings-caption-size: max(12px, calc(var(--settings-text-size) - 1px));
+  font-size: var(--settings-text-size);
+  container: settings / inline-size;
+}
+
+.app-shell .workspace-settings .right-pane :where(
+  p, li, dl, label, button, input, select, textarea,
+  .settings-control-section > span,
+  .settings-section-lead > strong,
+  .settings-disclosure > summary strong,
+  .settings-guide-callout strong,
+  .settings-connector-flow li > span,
+  .field-label, .help-copy
+) {
+  font-size: var(--settings-text-size);
+  line-height: 1.5;
+}
+
+.app-shell .workspace-settings .right-pane :where(
+  small,
+  .settings-section-lead > span,
+  .settings-guide-callout > div > span,
+  .learning-card-meta, .learning-card-action,
+  .settings-diagnostics-privacy, .settings-diagnostics-status
+) {
+  font-size: var(--settings-caption-size);
+  line-height: 1.5;
+}
+
+.app-shell .workspace-settings .right-pane h1 {
+  font-size: calc(var(--settings-text-size) + 10px);
+}
+
+.app-shell .workspace-settings .right-pane h2 {
+  font-size: calc(var(--settings-text-size) + 6px);
+}
+
+.app-shell .workspace-settings .right-pane :where(h3, .learning-card > strong) {
+  font-size: calc(var(--settings-text-size) + 1px);
+}
+
+.app-shell .workspace-settings .right-pane :where(button, summary, .toggle-row) {
+  overflow-wrap: anywhere;
+}
+
+.app-shell .workspace-settings .inspector-list {
+  grid-template-columns: minmax(7em, .35fr) minmax(0, 1fr);
+  column-gap: 16px;
+}
+
+.app-shell .workspace-settings .inspector-list :where(dt, dd) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.app-shell .workspace-settings .settings-disclosure > summary {
+  gap: 12px;
+}
+
+.app-shell .workspace-settings .settings-disclosure > summary > span {
+  min-width: 0;
+}
+
+.app-shell .workspace-settings .settings-disclosure > summary::after {
+  flex-shrink: 0;
+}
+
+.app-shell .workspace-settings .settings-disclosure > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+
+/* A wide app window can still have a narrow Settings panel beside Projects.
+   Reflow from the panel's available width, not the outer window breakpoint. */
+@container settings (max-width: 680px) {
+  .app-shell .workspace-settings .right-pane :where(
+    .settings-maintenance-grid, .settings-system-grid,
+    .settings-connector-flow, .protection-state-grid,
+    .settings-root-overview, .startup-preferences-grid
+  ) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workspace-settings .settings-guide-callout {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .workspace-settings .settings-guide-callout > button {
+    align-self: flex-start;
+  }
+}
+
+/* At high zoom / low window height, a multi-line sticky header can cover the
+   entire scrollport. Let it scroll normally so every setting stays reachable. */
+@media (max-height: 560px) {
+  .app-shell .workspace-settings .tool-workspace-header {
+    position: static;
+  }
+}

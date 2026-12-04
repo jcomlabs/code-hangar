@@ -1,0 +1,37 @@
+[package]
+name = "hangar-ai"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+# Connector-edition-only crate: the workspace's ONLY outbound-network module. Compiled
+# solely into hangar-api's `online_ai` desktop Connector feature — never the strict core lane,
+# Local edition, or the separately spawned local stdio sidecar
+# or Local edition (CI-enforced by scripts/check-no-outbound-deps.mjs). reqwest uses the OS TLS stack
+# (SChannel on Windows); no OpenSSL.
+[dev-dependencies]
+hangar-test-fixtures = { path = "../hangar-test-fixtures", features = ["credential-vault"] }
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+hangar-intelligence = { path = "../hangar-intelligence" }
+hangar-core = { path = "../hangar-core" }
+hangar-credentials = { path = "../hangar-credentials" }
+hangar-fs = { path = "../hangar-fs" }
+blake3.workspace = true
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+# Same URL parser reqwest uses (already in the tree transitively): the loopback guard parses
+# the endpoint with `url` so its host EXACTLY matches the host reqwest will connect to. A
+# hand-rolled parser diverged from WHATWG (e.g. backslash handling), which is a loopback-bypass
+# class of bug for the only outbound surface — so we depend on the real parser here.
+url = "2"
+# Overwrites Code Hangar's own copies of a key when they are dropped. The vault also exposes its
+# reads as the same zeroizing secret type through hangar-credentials.
+zeroize = "1"
+
+# Turns off Windows' start-failure dialog while Codex is started (codex_oauth::spawn_reporting_failure):
+# without it, a chosen file that isn't a program for this PC makes the start wait on a system
+# dialog that may never be seen.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_WinTrust", "Win32_System_Diagnostics_Debug", "Win32_Storage_FileSystem"] }

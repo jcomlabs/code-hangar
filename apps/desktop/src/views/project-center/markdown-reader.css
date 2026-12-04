@@ -1,0 +1,260 @@
+/* Sticky offsets are measured inside the reader's top padding, so top: 0 left a
+ * see-through gap above the bar. A negative top equal to that padding keeps the
+ * bar flush with the top of the scroll area. */
+.markdown-reader-outline {
+  position: sticky;
+  top: calc(-1 * var(--reader-padding-top, 0px));
+  left: 0;
+  max-width: 100%;
+  z-index: 2;
+  margin: -8px -8px 18px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.markdown-reader-outline > summary {
+  cursor: pointer;
+  font-size: calc(12px * var(--text-scale, 1));
+  font-weight: 600;
+}
+
+.markdown-reader-outline > summary span {
+  margin-left: 8px;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.markdown-reader-outline nav {
+  display: grid;
+  gap: 3px;
+  max-height: min(40vh, 280px);
+  overflow-y: auto;
+  padding-top: 10px;
+}
+
+.markdown-reader-outline nav button {
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  padding-left: calc(8px + var(--heading-depth, 0) * 12px);
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.markdown-reader-outline nav button:hover,
+.markdown-reader-outline nav button:focus-visible {
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+/* A heading you jump to lands below the sticky bars: On this page alone, or
+ * Find plus On this page. */
+.markdown-preview :is(h1, h2, h3, h4, h5, h6)[id],
+.markdown-preview [id] {
+  scroll-margin-top: 64px;
+}
+
+.reader-find ~ .markdown-preview :is(h1, h2, h3, h4, h5, h6)[id],
+.reader-find ~ .markdown-preview [id] {
+  scroll-margin-top: 120px;
+}
+
+.markdown-preview :is(h1, h2, h3, h4, h5, h6)[tabindex]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
+}
+
+.reader-find {
+  position: sticky;
+  top: calc(-1 * var(--reader-padding-top, 0px));
+  left: 0;
+  max-width: 100%;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -8px -8px 18px;
+  padding: 9px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.reader-find input {
+  flex: 1 1 150px;
+  min-width: 70px;
+  width: 150px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: calc(12px * var(--text-scale, 1));
+}
+
+.reader-find button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+}
+
+.reader-find button:hover:not(:disabled),
+.reader-find button[aria-pressed="true"] {
+  border-color: var(--line-strong);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.reader-find-status {
+  min-width: 70px;
+  font-size: calc(11px * var(--text-scale, 1));
+  color: var(--muted);
+  text-align: center;
+}
+
+.reader-find-limit {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: calc(11px * var(--text-scale, 1));
+}
+
+.reader-find + .markdown-reader-outline {
+  top: calc(60px - var(--reader-padding-top, 0px));
+}
+
+.source-reading-note {
+  position: sticky;
+  left: 0;
+  max-width: 100%;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: calc(12px * var(--text-scale, 1));
+  line-height: 1.5;
+}
+
+.preview-surface[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+
+.preview-surface {
+  --reader-padding-background: #fff;
+}
+
+/* The reading size is independent of the denser application chrome. Previously
+ * selecting Large inherited the 14px UI font and shrank the 15px document,
+ * while tables, headings and fenced code stayed at fixed sizes. */
+.app-shell { --document-reading-size: 15px; }
+.app-shell[data-font-size="compact"] { --document-reading-size: 14px; }
+.app-shell[data-font-size="large"] { --document-reading-size: 17px; }
+.app-shell[data-font-size="xlarge"] { --document-reading-size: 19px; }
+
+.app-shell .preview-surface > .markdown-preview {
+  font-size: var(--document-reading-size);
+}
+
+.preview-surface > .markdown-preview h1 { font-size: 2.067em; }
+.preview-surface > .markdown-preview h2 { font-size: 1.467em; }
+.preview-surface > .markdown-preview h3 { font-size: 1.2em; }
+.preview-surface > .markdown-preview table { font-size: inherit; }
+.preview-surface > .markdown-preview pre { font-size: 0.92em; }
+.preview-surface > .markdown-preview pre code {
+  font-size: inherit;
+  border: 0;
+}
+
+.app-shell[data-theme="oled"] .preview-surface {
+  --reader-padding-background: #000;
+}
+
+.numbered-source-preview {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  width: max-content;
+  min-width: 100%;
+  /* Reserve the empty final line after a trailing newline too. */
+  min-height: calc(var(--source-line-count) * 1lh + 38px);
+  font: inherit;
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  line-height: 1.55;
+}
+
+.preview-surface .source-preview {
+  font-size: inherit;
+}
+
+/* Rendered code fits its column and scrolls sideways inside its own box. Source
+ * view keeps max-content, where the reader itself scrolls past the line numbers. */
+.preview-surface .source-preview.readable-preview {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.numbered-source-preview > .source-preview {
+  flex: 1 0 auto;
+  min-width: 0;
+  border-left: 0;
+  border-radius: 0 8px 8px 0;
+  padding-left: 12px;
+}
+
+.source-line-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  flex: 0 0 var(--source-gutter-width);
+  min-width: 4ch;
+  border: 1px solid var(--line);
+  border-radius: 8px 0 0 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  pointer-events: none;
+  user-select: none;
+}
+
+.source-line-gutter::before {
+  /* Sticky positioning stops at the reader's content edge. Cover its left
+     padding too, so a wide source cannot reappear to the left of the numbers.
+     The scrolling article clips this mask to its viewport in every layout. */
+  content: "";
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  right: calc(100% + 1px);
+  width: 100vw;
+  background: var(--reader-padding-background);
+  pointer-events: none;
+}
+
+.source-line-labels {
+  position: absolute;
+  right: 10px;
+  text-align: right;
+  white-space: pre;
+}
+
+.source-line-labels::before {
+  content: attr(data-line-labels);
+}

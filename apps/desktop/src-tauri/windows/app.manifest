@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Tauri's own manifest, plus one line.
+
+  Everything above `windowsSettings` is copied verbatim from
+  tauri-build's `windows-app-manifest.xml`, so replacing the default does not
+  silently drop the Common-Controls v6 dependency it was there to declare.
+
+  `longPathAware` is the addition. Windows enforces MAX_PATH (260 characters) on
+  a process unless BOTH the machine has LongPathsEnabled and the process opts in
+  here — a machine with the registry key set still gets the old limit without
+  this element. Without it, `hangar-fs` could not read a file's identity past
+  that depth, so the reader refused to open it and said the identity could not
+  be verified. It could not: the call never reached the file. A project with a
+  deeply nested tree had files the app listed and then would not show.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>

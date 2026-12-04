@@ -1,0 +1,23 @@
+[package]
+name = "hangar-credentials"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+# Enabled by hangar-test-fixtures only. No runtime or filename opt-in.
+test-process = []
+
+# Local credential storage shared by the desktop AI edition and its local stdio
+# sidecar. This crate parses addresses only to bind secrets to an origin. It
+# contains no HTTP/DNS client and performs no outbound I/O.
+[dependencies]
+blake3.workspace = true
+keyring = { version = "3", features = ["windows-native"] }
+serde.workspace = true
+serde_json.workspace = true
+url = "2"
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }

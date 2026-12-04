@@ -1,0 +1,124 @@
+{
+  "provenance": {
+    "kind": "search-fold-parity-corpus",
+    "why": "Synthetic multilingual inputs shared by the Rust catalog scorer and TypeScript project filters.",
+    "read_by": [
+      "crates/hangar-nav/src/lib.rs (folds_every_shared_corpus_case_the_same_way)",
+      "apps/desktop/src/__tests__/search-fold-parity.test.ts"
+    ]
+  },
+  "shared": [
+    {
+      "input": "README.md",
+      "folded": "readme.md",
+      "why": "ASCII must fold exactly as lowercasing did"
+    },
+    {
+      "input": "Sample-QA-Stage",
+      "folded": "sample-qa-stage"
+    },
+    {
+      "input": "",
+      "folded": ""
+    },
+    {
+      "input": "Acentuação",
+      "folded": "acentuacao",
+      "why": "Portuguese accent folding"
+    },
+    {
+      "input": "ACENTUAÇÃO",
+      "folded": "acentuacao",
+      "why": "capitals: neither lower() nor to_ascii_lowercase touched Ç or Ã"
+    },
+    {
+      "input": "acentuação",
+      "folded": "acentuacao",
+      "why": "the same word decomposed, which is how macOS hands over a filename"
+    },
+    {
+      "input": "Exemplo-🔥.md",
+      "folded": "exemplo-🔥.md",
+      "why": "Synthetic accented filename with an emoji that must survive untouched."
+    },
+    {
+      "input": "Relatório Anual",
+      "folded": "relatorio anual"
+    },
+    {
+      "input": "Español Ñandú",
+      "folded": "espanol nandu"
+    },
+    {
+      "input": "Français Œuvre",
+      "folded": "francais oeuvre",
+      "why": "Œ expands to two letters"
+    },
+    {
+      "input": "Straße",
+      "folded": "strasse",
+      "why": "ß expands and does not decompose"
+    },
+    {
+      "input": "Æther",
+      "folded": "aether"
+    },
+    {
+      "input": "Øresund",
+      "folded": "oresund",
+      "why": "Ø has no decomposition at all"
+    },
+    {
+      "input": "Łódź",
+      "folded": "lodz",
+      "why": "Ł has no decomposition; ó and ź do"
+    },
+    {
+      "input": "Čeština",
+      "folded": "cestina"
+    },
+    {
+      "input": "Þór",
+      "folded": "thor"
+    },
+    {
+      "input": "Ðanica",
+      "folded": "danica"
+    },
+    {
+      "input": "İstanbul",
+      "folded": "istanbul",
+      "why": "lowercases to i plus a combining dot, which is dropped"
+    },
+    {
+      "input": "ılık",
+      "folded": "ilik",
+      "why": "dotless i folds to i, and must not depend on a Turkish host locale"
+    },
+    {
+      "input": "Привет",
+      "folded": "привет",
+      "why": "Cyrillic without marks is left alone by both"
+    },
+    {
+      "input": "日本語",
+      "folded": "日本語"
+    },
+    {
+      "input": "🔥",
+      "folded": "🔥"
+    }
+  ],
+  "frontendOnly": [
+    {
+      "input": "Ελλάδα",
+      "folded": "ελλαδα",
+      "why": "The frontend runs NFKD first, so it strips accents from every script that decomposes. The database cannot: the normalization crate is not in the offline registry, so hangar-nav leaves precomposed non-Latin letters as they are and folds this to \"ελλάδα\". The frontend is deliberately a superset — never a different answer, only a wider one."
+    },
+    {
+      "input": "Ёлка",
+      "folded": "елка",
+      "why": "Same reason: Ё decomposes under NFKD, and the backend keeps it precomposed."
+    }
+  ]
+}

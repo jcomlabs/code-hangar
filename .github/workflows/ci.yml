@@ -1,0 +1,112 @@
+name: ci
+
+# These lanes are run on the maintainer's machine, where the whole gate lives
+# (scripts/local-ci.ps1). They are kept here as the canonical list of what that
+# gate covers, and run only when someone asks for them: one hosted job cannot
+# finish twelve serial compile lanes inside its time limit, and nothing is
+# published from here.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: clippy,rustfmt
+      - run: npm ci
+      # The dependency checks run cargo offline: fetch the locked crates first.
+      - run: cargo fetch --locked
+      - run: npm run check
+      # Pull requests may legitimately contain an external contributor's
+      # identity. They still receive the full path/blob/privacy history scan;
+      # the owner/automation identity allowlist applies to protected pushes.
+      - run: npm run audit:publication:content
+        if: github.repository == 'jcomlabs/code-hangar' && github.event_name == 'pull_request'
+      - run: npm run audit:publication
+        if: github.repository == 'jcomlabs/code-hangar' && github.event_name != 'pull_request'
+      - run: npm audit --audit-level=high
+      # Synthetic, local-only process/custody regressions. None opens a provider,
+      # listener or network connection.
+      - run: pwsh -NoProfile -File scripts/test-release-git-boundary.ps1 -SelfTest
+      - run: pwsh -NoProfile -File scripts/test-qa-source-custody.ps1 -SelfTest
+      - run: pwsh -NoProfile -File scripts/sandbox-lifecycle-agent.selftest.ps1
+      - run: pwsh -NoProfile -File scripts/cli-packaging-selftest.ps1
+      - run: pwsh -NoProfile -File scripts/local-ci-perf.test.ps1
+      - run: pwsh -NoProfile -File scripts/build-qa-pair.ps1 -SelfTest
+      - run: pwsh -NoProfile -File scripts/owner-cli-acceptance.selftest.ps1
+      - run: cargo fmt --all --check
+      # The connected runtime crates link hangar-api with agent_automation; left in
+      # the workspace, feature unification would turn it on for the core lane. The
+      # broker-only CLI is kept in the same dedicated Connector lane so core/Local
+      # never treat it as a base-build artifact.
+      - run: cargo test --locked --offline --workspace --exclude hangar-mcp --exclude code-hangar-mcp --exclude hangar-appconfig --exclude code-hangar-cli --no-default-features --features core
+      - run: cargo clippy --locked --offline --workspace --exclude hangar-mcp --exclude code-hangar-mcp --exclude hangar-appconfig --exclude code-hangar-cli --all-targets --no-default-features --features core -- -D warnings
+      # Run the complete feature-gated Local graph. Selecting only the desktop
+      # and API packages would compile dependencies without running their
+      # mutation tests.
+      - run: cargo test --locked --offline --workspace --exclude hangar-mcp --exclude code-hangar-mcp --exclude hangar-appconfig --exclude code-hangar-cli --no-default-features --features mutation
+      - run: cargo clippy --locked --offline --workspace --exclude hangar-mcp --exclude code-hangar-mcp --exclude hangar-appconfig --exclude code-hangar-cli --all-targets --no-default-features --features mutation -- -D warnings
+      # The workspace-wide Connector lane executes hangar-agent and hangar-db's
+      # feature-gated ACK, replay and interleaving regressions as tests, rather
+      # than merely compiling them as hangar-api dependencies.
+      - run: cargo test --locked --offline --workspace --exclude hangar-mcp --exclude code-hangar-mcp --exclude hangar-appconfig --exclude code-hangar-cli --no-default-features --features agent_automation
+      - run: cargo clippy --locked --offline --workspace --exclude hangar-mcp --exclude code-hangar-mcp --exclude hangar-appconfig --exclude code-hangar-cli --all-targets --no-default-features --features agent_automation -- -D warnings
+      - run: cargo test --locked --offline -p hangar-mcp -p code-hangar-mcp -p hangar-appconfig
+      - run: cargo clippy --locked --offline -p hangar-mcp -p code-hangar-mcp -p hangar-appconfig --all-targets -- -D warnings
+      - run: cargo test --locked --offline -p code-hangar-cli
+      - run: cargo clippy --locked --offline -p code-hangar-cli --all-targets -- -D warnings
+      # Compile and test the debug-only QA identity path with one exact embedded
+      # identifier. The test also changes the runtime environment and proves it
+      # cannot alter either the descriptor or credential namespace binding.
+      - run: cargo test --locked --offline -p code-hangar-cli --features qa-identifier
+        env:
+          CODE_HANGAR_CLI_QA_IDENTIFIER: local.codehangar.qa-ci-binding
+      - run: cargo clippy --locked --offline -p code-hangar-cli --features qa-identifier --all-targets -- -D warnings
+        env:
+          CODE_HANGAR_CLI_QA_IDENTIFIER: local.codehangar.qa-ci-binding
+      # Even with every feature requested, release mode must remain bound to the
+      # fixed production identifier and original production credential account.
+      - run: cargo check --locked --offline -p code-hangar-cli --all-features --release
+      - run: cargo test --locked --offline -p code-hangar-cli --all-features --release
+      - run: cargo check --locked --offline -p hangar-api --release --features synthetic_cli_e2e --bin code-hangar-synthetic-e2e-child
+      - run: cargo test --locked --offline -p hangar-api --features synthetic_cli_e2e --test cli_synthetic_e2e
+      - run: cargo build --locked --offline -p code-hangar-cli -p code-hangar-mcp --release
+      - name: Stage exact Connector external binaries
+        shell: pwsh
+        run: |
+          $hostLine = rustc -vV | Where-Object { $_ -like 'host: *' }
+          if (@($hostLine).Count -ne 1) { throw 'rustc did not report exactly one host triple.' }
+          $targetTriple = ([string]$hostLine).Substring('host: '.Length).Trim()
+          if ($targetTriple -notmatch '^[A-Za-z0-9_.-]+$') { throw 'rustc reported an unsafe host triple.' }
+          $binaryRoot = Join-Path $PWD 'apps/desktop/src-tauri/binaries'
+          [void][System.IO.Directory]::CreateDirectory($binaryRoot)
+          Copy-Item -LiteralPath 'target/release/code-hangar.exe' -Destination (Join-Path $binaryRoot "code-hangar-$targetTriple.exe") -Force
+          Copy-Item -LiteralPath 'target/release/code-hangar-mcp.exe' -Destination (Join-Path $binaryRoot "code-hangar-mcp-$targetTriple.exe") -Force
+      - run: npm --workspace apps/desktop run build:connector
+      # The Connector config and backend feature must compile together. Bundling
+      # remains in the signed, pinned-WebView2 packaging gate.
+      - run: npx tauri build --no-bundle --features agent_automation --config src-tauri/tauri.connector.conf.json -- --locked --offline
+        working-directory: apps/desktop
+      - run: npm --workspace apps/desktop run build:local
+      # Compile the Local config with its shipped mutation feature after the
+      # Connector build. This proves the Local graph/config does not need CLI,
+      # MCP or agent_automation artifacts left by the preceding lane.
+      - run: npx tauri build --no-bundle --features mutation -- --locked --offline
+        working-directory: apps/desktop

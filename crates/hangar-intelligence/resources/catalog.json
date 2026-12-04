@@ -1,0 +1,134 @@
+[
+  {
+    "schema": "chmodel/1",
+    "profile": "Basic",
+    "modelId": "knowledgator/gliclass-small-v1.0",
+    "revision": "21edefaf7951f68c68c505f9139ba536d3b448f7",
+    "platform": "windows-x64-cpu",
+    "runtimeApi": 27,
+    "maxTokens": 512,
+    "files": [
+      {
+        "sha256": "825c1f9231ec43d7acab7f21ef0b5954a06aaf3cf5660511883a2775e2459bb8",
+        "name": "model.onnx",
+        "bytes": 174140148
+      },
+      {
+        "sha256": "519648948c4c59da1af88f2cf2c8b4f84417b5c673981bc9809abf84cda1b7cc",
+        "name": "tokenizer.json",
+        "bytes": 8649234
+      },
+      {
+        "sha256": "b33db19834703b07f60237f3d940e898076d65be062da9242960ccc3f5522e14",
+        "name": "config.json",
+        "bytes": 1011
+      },
+      {
+        "sha256": "8c7ddda9cb08ae0c1001e3caf4079bbe507aa43b0b6ccb99f6a3edafddffc2af",
+        "name": "LICENSE",
+        "bytes": 11354
+      },
+      {
+        "sha256": "82cb916dd31e2cf3549463936d9b5036d62cbd16dbcded66af1033b4ed7d9f45",
+        "name": "evaluation.json",
+        "bytes": 96
+      }
+    ],
+    "calibration": {
+      "evaluationId": "",
+      "minimumScore": 0.8,
+      "minimumMargin": 0.2,
+      "qualified": false
+    },
+    "measuredRamBytes": null,
+    "measuredP95Ms": null
+  },
+  {
+    "schema": "chmodel/1",
+    "profile": "Balanced",
+    "modelId": "knowledgator/gliclass-base-v1.0",
+    "revision": "aa3ac24a77860a033c9e9a3aa90d5872722cb7bf",
+    "platform": "windows-x64-cpu",
+    "runtimeApi": 27,
+    "maxTokens": 512,
+    "files": [
+      {
+        "sha256": "8eb7db6e3c82746b5bc917305b2cf6dc2b020c1223205ed8638f26dd8ee428e1",
+        "name": "model.onnx",
+        "bytes": 245961591
+      },
+      {
+        "sha256": "519648948c4c59da1af88f2cf2c8b4f84417b5c673981bc9809abf84cda1b7cc",
+        "name": "tokenizer.json",
+        "bytes": 8649234
+      },
+      {
+        "sha256": "63c1365da8875297f5749102bdadbb990fd653fa0d47f724efc6a8c6030ed0b1",
+        "name": "config.json",
+        "bytes": 1001
+      },
+      {
+        "sha256": "8c7ddda9cb08ae0c1001e3caf4079bbe507aa43b0b6ccb99f6a3edafddffc2af",
+        "name": "LICENSE",
+        "bytes": 11354
+      },
+      {
+        "sha256": "82cb916dd31e2cf3549463936d9b5036d62cbd16dbcded66af1033b4ed7d9f45",
+        "name": "evaluation.json",
+        "bytes": 96
+      }
+    ],
+    "calibration": {
+      "evaluationId": "",
+      "minimumScore": 0.8,
+      "minimumMargin": 0.2,
+      "qualified": false
+    },
+    "measuredRamBytes": null,
+    "measuredP95Ms": null
+  },
+  {
+    "schema": "chmodel/1",
+    "profile": "Extended",
+    "modelId": "knowledgator/gliclass-large-v1.0",
+    "revision": "ae8a18644e84cfda53325bd91c7941f2f6fd0ccb",
+    "platform": "windows-x64-cpu",
+    "runtimeApi": 27,
+    "maxTokens": 512,
+    "files": [
+      {
+        "sha256": "ff584d591129fcd156edfbdd1764631e4d68005281d7614e90044340c4797f5d",
+        "name": "model.onnx",
+        "bytes": 645276953
+      },
+      {
+        "sha256": "519648948c4c59da1af88f2cf2c8b4f84417b5c673981bc9809abf84cda1b7cc",
+        "name": "tokenizer.json",
+        "bytes": 8649234
+      },
+      {
+        "sha256": "ecf66bb1225ac76a97b25164d19220d8bd7664607e77207a834804024e66b9c2",
+        "name": "config.json",
+        "bytes": 999
+      },
+      {
+        "sha256": "8c7ddda9cb08ae0c1001e3caf4079bbe507aa43b0b6ccb99f6a3edafddffc2af",
+        "name": "LICENSE",
+        "bytes": 11354
+      },
+      {
+        "sha256": "82cb916dd31e2cf3549463936d9b5036d62cbd16dbcded66af1033b4ed7d9f45",
+        "name": "evaluation.json",
+        "bytes": 96
+      }
+    ],
+    "calibration": {
+      "evaluationId": "",
+      "minimumScore": 0.8,
+      "minimumMargin": 0.2,
+      "qualified": false
+    },
+    "measuredRamBytes": null,
+    "measuredP95Ms": null
+  }
+]

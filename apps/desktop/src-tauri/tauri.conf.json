@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Code Hangar",
+  "version": "0.1.3",
+  "identifier": "local.codehangar.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build:local",
+    "devUrl": "http://127.0.0.1:5173",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "publisher": "JCOM Labs",
+    "homepage": "https://github.com/jcomlabs/code-hangar",
+    "copyright": "© 2026 JC-OM and Code Hangar contributors",
+    "category": "DeveloperTool",
+    "shortDescription": "Find, understand and safely clean up your AI coding projects.",
+    "longDescription": "Code Hangar finds the projects and conversations your AI coding tools (Claude, Cursor, ChatGPT and more) leave on your PC, and helps you read and understand them. It shows what takes space and lets you choose how to free it: back up, then delete (recommended), send to the Recycle Bin, or delete permanently, which asks you again. Files you move to a recovery folder can be restored from Recovery. No account, no telemetry and no internet: everything stays on your PC, and Code Hangar's data file is encrypted.",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English"],
+        "installerHooks": "./windows/shell-integration.nsh"
+      }
+    }
+  }
+}

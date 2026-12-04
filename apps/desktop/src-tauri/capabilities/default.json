@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Code Hangar desktop capabilities shared by the Local and AI Connector editions.",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default", "dialog:allow-open", "dialog:allow-confirm", "dialog:allow-ask"]
+}

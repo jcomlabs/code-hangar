@@ -1,0 +1,45 @@
+[package]
+name = "code-hangar-desktop"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+default = ["core"]
+core = [
+  "hangar-api/core",
+  "hangar-core/core",
+]
+mutation = [
+  "hangar-api/mutation",
+  "hangar-core/mutation",
+]
+local_intelligence = ["hangar-api/local_intelligence"]
+agent_automation = [
+  "mutation",
+  "hangar-api/online_ai",
+  "hangar-core/agent_automation",
+]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+chrono.workspace = true
+hangar-api = { path = "../../../crates/hangar-api", default-features = false }
+hangar-core = { path = "../../../crates/hangar-core", default-features = false }
+hangar-fs = { path = "../../../crates/hangar-fs", default-features = false }
+hangar-security = { path = "../../../crates/hangar-security", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { workspace = true, features = ["tray-icon"] }
+tauri-plugin-dialog.workspace = true
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+winreg = "0.56"
+
+[dev-dependencies]
+hangar-test-fixtures = { path = "../../../crates/hangar-test-fixtures", features = ["credential-vault"] }
+tempfile.workspace = true

@@ -1,0 +1,237 @@
+/*
+ * Review & clean › Delete (DeleteFilesDialog) and its result card in the
+ * Free up space panel. Every selector starts with .app-shell so it wins over
+ * the theme blocks later in styles.css (the OLED cascade). Colours come only
+ * from the theme tokens, so light, dark, OLED and high contrast all follow.
+ */
+
+/* The height limit, the scrolling body and the pinned Cancel / Delete row come
+   from the shared "modal safety" block at the end of styles.css, which keeps
+   every dialog inside the window. */
+.app-shell .delete-files-dialog {
+  width: min(640px, calc(100vw - 32px));
+}
+
+.app-shell .delete-files-body {
+  display: grid;
+  gap: 12px;
+}
+
+.app-shell .delete-files-checking,
+.app-shell .delete-files-note {
+  margin: 0;
+  color: var(--text);
+}
+
+.app-shell .delete-files-kept p {
+  margin: 0 0 6px;
+}
+
+.app-shell .delete-files-links-list {
+  max-height: 11rem;
+  overflow: auto;
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: calc(12px * var(--text-scale, 1));
+}
+
+.app-shell .delete-files-links-list code {
+  overflow-wrap: anywhere;
+}
+
+.app-shell .delete-files-links p {
+  margin: 0;
+}
+
+.app-shell .delete-files-kept-list {
+  margin: 0 0 6px;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.app-shell .delete-files-modes {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.app-shell .delete-files-modes > legend {
+  font-weight: 600;
+  margin-bottom: 6px;
+  padding: 0;
+}
+
+.app-shell .delete-files-mode {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface);
+  align-items: flex-start;
+}
+
+.app-shell .delete-files-mode.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.app-shell .delete-files-mode > span {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.app-shell .delete-files-badge {
+  font-style: normal;
+  font-weight: 500;
+  color: var(--accent-strong);
+}
+
+.app-shell .delete-files-small {
+  color: var(--muted);
+}
+
+.app-shell .delete-files-refusal {
+  color: var(--warning);
+}
+
+/* Folders kept as one item (node_modules, .git and the like), owner decision of 26 Sep. */
+.app-shell .delete-files-unlisted {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.app-shell .delete-files-unlisted > legend {
+  font-weight: 600;
+  margin-bottom: 6px;
+  padding: 0;
+}
+
+.app-shell .delete-files-unlisted-group {
+  display: grid;
+  gap: 6px;
+}
+
+.app-shell .delete-files-unlisted-group p {
+  margin: 0;
+}
+
+/* The shared caches' own tick (owner decision of 2 Oct 2026): a warning
+   sentence with its icon, not the red danger box the Git history gets. */
+.app-shell .delete-files-caches > p svg {
+  color: var(--warning);
+  vertical-align: -3px;
+}
+
+/* While a check lists ticked folders: the backup's progress look, with the
+   line taking the room a count would (the count is in the line itself). */
+.app-shell .delete-files-check-progress .mutation-progress-head strong {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.app-shell .delete-files-danger {
+  border: 1px solid var(--error-text);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--danger-bg);
+  color: var(--text);
+  display: grid;
+  gap: 8px;
+}
+
+.app-shell .delete-files-danger p {
+  margin: 0;
+}
+
+.app-shell .delete-backup-dialog .delete-files-danger code {
+  overflow-wrap: anywhere;
+}
+
+.app-shell .delete-files-after-backup {
+  display: grid;
+  gap: 6px;
+}
+
+.app-shell .delete-files-after-backup p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.app-shell .delete-files-after-backup svg {
+  color: var(--accent);
+  vertical-align: -3px;
+}
+
+.app-shell .delete-files-valid {
+  margin: 0;
+}
+
+/* The Delete card and the result card in Review & clean's Free up space panel. */
+.app-shell .free-space-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--surface);
+  display: grid;
+  gap: 8px;
+}
+
+.app-shell .free-space-card p {
+  margin: 0;
+}
+
+.app-shell .free-space-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.app-shell .free-space-card-head > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.app-shell .free-space-card-head small {
+  color: var(--muted);
+}
+
+.app-shell .review-delete-result {
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.app-shell .review-delete-result.stopped,
+.app-shell .review-delete-result.unknown {
+  border-color: var(--warning);
+}
+
+/* The space a delete freed leads the result card. */
+.app-shell .review-delete-result .review-delete-freed {
+  font-size: 1.25rem;
+  font-weight: 750;
+  color: var(--text);
+}
+
+.app-shell .free-space-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  color: var(--muted);
+}

@@ -1,0 +1,100 @@
+#!/bin/bash
+# codehangar-managed-publication-guard-v1
+
+# Git invokes a non-bare push hook from the worktree root. Canonicalize both
+# executables before trusting them. The lower-case comparison is deliberately
+# conservative on case-sensitive systems and closes NTFS case aliases on
+# Windows; readlink -f also follows a symlink or junction to its real target.
+fail_tool() {
+  echo "Code Hangar: public push refused because the local toolchain could not be proved safe." >&2
+  exit 1
+}
+
+canonical_path() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  command -p readlink -f -- "$1" 2>/dev/null
+}
+
+# One folder can answer to two spellings. Beside every long folder name Windows keeps
+# an old short one, with a tilde and a digit in it, and here pwd -P and readlink -f
+# disagree about which to report, and can even disagree about the mount prefix, so a
+# text prefix alone can call a tool inside the repository an outside tool. Keep the
+# lower-case prefix test, which closes NTFS case aliases, and then walk the candidate's
+# own parents comparing device and inode with -ef. A root we cannot stat counts as a
+# match, so this only ever refuses more than the text test refused.
+inside_repository() {
+  local parent="${1%/}"
+  local child="$2"
+  local parent_key="${parent,,}"
+  local child_key="${child,,}"
+  case "$child_key" in "$parent_key"|"$parent_key"/*) return 0 ;; esac
+  [ -d "$parent" ] || return 0
+  local current="$child"
+  while [ -n "$current" ]; do
+    if [ -e "$current" ] && [ "$current" -ef "$parent" ]; then
+      return 0
+    fi
+    case "$current" in
+      */?*) current="${current%/*}" ;;
+      *) current="" ;;
+    esac
+  done
+  return 1
+}
+
+path_for_native_process() {
+  local source_path="$1"
+  case "${OSTYPE:-}" in
+    mingw*|msys*|cygwin*)
+      local cygpath_path converted_path
+      cygpath_path="$(canonical_path "$(command -p -v cygpath 2>/dev/null)")" || return 1
+      [ -f "$cygpath_path" ] && [ -x "$cygpath_path" ] || return 1
+      if inside_repository "$repo_root" "$cygpath_path"; then
+        return 1
+      fi
+      converted_path="$("$cygpath_path" -aw "$source_path" 2>/dev/null)" || return 1
+      case "$converted_path" in
+        [A-Za-z]:\\*) printf '%s\n' "$converted_path" ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *)
+      printf '%s\n' "$source_path"
+      ;;
+  esac
+}
+
+repo_root="$(canonical_path "$(pwd -P)")" || fail_tool
+node_path_posix="$(canonical_path "$(command -v node 2>/dev/null)")" || fail_tool
+git_path_posix="$(canonical_path "$(command -v git 2>/dev/null)")" || fail_tool
+[ -f "$node_path_posix" ] && [ -x "$node_path_posix" ] || fail_tool
+[ -f "$git_path_posix" ] && [ -x "$git_path_posix" ] || fail_tool
+if inside_repository "$repo_root" "$node_path_posix" || inside_repository "$repo_root" "$git_path_posix"; then
+  fail_tool
+fi
+node_path_native="$(path_for_native_process "$node_path_posix")" || fail_tool
+git_path_native="$(path_for_native_process "$git_path_posix")" || fail_tool
+
+# Git and Node accept environment variables that can redirect object/config
+# reads or preload code before this hook. The checkout root is the only Git
+# context the guard needs, so remove every inherited Git selector and the two
+# Node preload mechanisms before starting the reviewed JavaScript boundary.
+for injected_name in ${!GIT_@}; do
+  unset "$injected_name"
+done
+unset NODE_OPTIONS NODE_PATH
+export CODEHANGAR_GIT_EXECUTABLE="$git_path_native"
+
+if [ ! -f scripts/pre-push-publication-guard.mjs ]; then
+  echo "Code Hangar: public push refused because the publication guard is absent from this checkout." >&2
+  exit 1
+fi
+
+# The JavaScript and its imported scanners live in the proposed checkout. A
+# malformed or malicious candidate can print arbitrary text, including local
+# paths, before it exits. Never relay child output from this privacy boundary.
+if "$node_path_native" scripts/pre-push-publication-guard.mjs "$1" "$2" >/dev/null 2>&1; then
+  exit 0
+fi
+echo "Code Hangar: public push refused because the local publication checks did not prove a safe result." >&2
+exit 1

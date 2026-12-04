@@ -1,0 +1,38 @@
+[package]
+name = "code-hangar-cli"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "code-hangar"
+path = "src/main.rs"
+
+[features]
+default = []
+# Debug-only subprocess proof support. Every hook is additionally kept behind
+# `debug_assertions`, so the feature is inert in release.
+synthetic-e2e = []
+# QA-pair builds bind the thin client to that pair's isolated Tauri identifier.
+# The compile-time value is used only in debug builds; release builds stay fixed
+# to the production identifier even when every feature is enabled.
+qa-identifier = []
+
+# Connector-only thin client. It has no catalog/database/filesystem policy,
+# mutation executor, model runtime, MCP server, HTTP client or socket stack.
+[dev-dependencies]
+hangar-test-fixtures = { path = "../../crates/hangar-test-fixtures", features = ["credential-vault"] }
+
+[dependencies]
+hangar-agent = { path = "../../crates/hangar-agent", features = ["agent_automation"] }
+hangar-credentials = { path = "../../crates/hangar-credentials" }
+serde.workspace = true
+serde_json.workspace = true
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+] }

@@ -1,0 +1,284 @@
+/* Explorer (owner decisions, 20 Nov 2026): folder colors.
+   Strong = a project's root, intermediate = holds a project, violet = looks like a
+   project but isn't added, grey = no project. Rules start with .app-shell so the
+   theme blocks later in styles.css don't win over them. */
+.app-shell .explorer-view {
+  --explorer-project: var(--accent);
+  /* Lighter than a project's own color on light themes, dimmer on dark ones. */
+  --explorer-contains: color-mix(in srgb, var(--accent) 58%, var(--surface));
+  --explorer-looks: var(--syntax-literal);
+  --explorer-none: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.app-shell .explorer-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.app-shell .explorer-breadcrumbs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  font-size: 0.86em;
+}
+
+.app-shell .explorer-breadcrumbs button {
+  border: 0;
+  background: none;
+  color: var(--muted);
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  max-width: 14ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-shell .explorer-breadcrumbs button:hover,
+.app-shell .explorer-breadcrumbs button:focus-visible {
+  color: var(--text);
+  background: var(--panel-subtle);
+}
+
+.app-shell .explorer-breadcrumbs button.current {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+.app-shell .explorer-toolbar-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.app-shell .explorer-toolbar-actions .spin {
+  animation: spin 1s linear infinite;
+}
+
+.app-shell .explorer-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.78em;
+  color: var(--muted);
+}
+
+.app-shell .explorer-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.app-shell .explorer-legend li span {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: var(--explorer-none);
+}
+
+.app-shell .explorer-legend .mark-project span { background: var(--explorer-project); }
+.app-shell .explorer-legend .mark-containsProject span { background: var(--explorer-contains); }
+.app-shell .explorer-legend .mark-looksLikeProject span { background: var(--explorer-looks); }
+
+.app-shell .explorer-measuring {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  font-size: 0.86em;
+}
+
+.app-shell .explorer-note {
+  margin: 4px 2px;
+  font-size: 0.84em;
+  color: var(--muted);
+}
+
+.app-shell .explorer-note.error {
+  color: var(--error-text);
+}
+
+.app-shell .explorer-summary {
+  margin: 0 2px;
+  font-size: 0.8em;
+  color: var(--muted);
+}
+
+.app-shell .explorer-rows {
+  overflow-y: auto;
+  max-height: calc(100vh - 300px);
+  min-height: 120px;
+}
+
+.app-shell .explorer-row-slot {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+
+.app-shell .explorer-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  padding: 0 8px 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.app-shell .explorer-row:hover,
+.app-shell .explorer-row:focus-visible {
+  background: var(--panel-subtle);
+}
+
+.app-shell .explorer-row-bar {
+  position: absolute;
+  left: 0;
+  top: 3px;
+  bottom: 3px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--explorer-none) 12%, transparent);
+  pointer-events: none;
+}
+
+.app-shell .explorer-row > :not(.explorer-row-bar) {
+  position: relative;
+}
+
+.app-shell .explorer-row-icon {
+  display: inline-flex;
+  color: var(--explorer-none);
+}
+
+.app-shell .explorer-row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-shell .explorer-row-size {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.84em;
+  color: var(--muted);
+}
+
+.app-shell .explorer-row-size.unknown {
+  opacity: 0.7;
+}
+
+.app-shell .explorer-row.kind-file .explorer-row-name,
+.app-shell .explorer-row.kind-link .explorer-row-name {
+  color: var(--muted);
+}
+
+.app-shell .explorer-row.mark-project .explorer-row-icon { color: var(--explorer-project); }
+.app-shell .explorer-row.mark-project .explorer-row-name { color: var(--explorer-project); font-weight: var(--weight-strong); }
+.app-shell .explorer-row.mark-project .explorer-row-bar { background: color-mix(in srgb, var(--explorer-project) 18%, transparent); }
+
+.app-shell .explorer-row.mark-containsProject .explorer-row-icon { color: var(--explorer-contains); }
+.app-shell .explorer-row.mark-containsProject .explorer-row-name { color: var(--explorer-contains); font-weight: var(--weight-medium); }
+.app-shell .explorer-row.mark-containsProject .explorer-row-bar { background: color-mix(in srgb, var(--explorer-contains) 15%, transparent); }
+
+.app-shell .explorer-row.mark-looksLikeProject .explorer-row-icon { color: var(--explorer-looks); }
+.app-shell .explorer-row.mark-looksLikeProject .explorer-row-name { color: var(--explorer-looks); }
+.app-shell .explorer-row.mark-looksLikeProject .explorer-row-bar { background: color-mix(in srgb, var(--explorer-looks) 14%, transparent); }
+
+.app-shell .explorer-drives {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.app-shell .explorer-drive {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.app-shell .explorer-drive-open {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 5px;
+}
+
+.app-shell .explorer-drive-open:hover,
+.app-shell .explorer-drive-open:focus-visible {
+  background: var(--panel-subtle);
+}
+
+.app-shell .explorer-drive-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.app-shell .explorer-drive-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.app-shell .explorer-drive-tag {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--panel-subtle);
+  color: var(--muted);
+  font-size: 0.78em;
+}
+
+.app-shell .explorer-drive-space,
+.app-shell .explorer-drive-status {
+  font-size: 0.8em;
+  color: var(--muted);
+}
+
+.app-shell .explorer-drive-bar {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--panel-subtle);
+  overflow: hidden;
+}
+
+.app-shell .explorer-drive-bar span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}

@@ -1,0 +1,116 @@
+# Code Hangar
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / frontend
+node_modules/
+dist/
+build/
+.vite/
+.next/
+.turbo/
+coverage/
+*.tsbuildinfo
+
+# Tauri
+src-tauri/target/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+# Connector-edition sidecar (built by scripts/package-connector.ps1)
+apps/desktop/src-tauri/binaries/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.kdbx
+*.ovpn
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+.npmrc
+.pypirc
+auth.json
+secrets.json
+secret.json
+*token*.json
+*credential*.json
+credentials.json
+oauth*.json
+!fixtures/sensitive-project/.env
+!fixtures/sensitive-project/credentials.json
+!fixtures/sensitive-project/token.json
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Claude Code session tooling (local only, not project code)
+.claude/launch.json
+.claude/settings.local.json
+scratch/
+
+# Logs
+*.log
+logs/
+
+# Local app data / generated fixtures
+.local/
+.tmp/
+tmp/
+fixtures/generated/
+
+# Code Hangar runtime data
+CodeHangarData/
+AIHangarData/
+quarantine/
+backups/
+db/*.sqlite
+db/*.sqlite-*
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+*.dmp
+*.dump
+
+# Python bytecode from helper scripts
+__pycache__/
+*.pyc
+
+# Private engineering records stay on this machine, never in any remote.
+/docs/qa/
+/docs/research/
+/docs/roadmap_finishers.md
+/docs/v1_fatal_readiness.md
+/FIRST_AGENT_PROMPT.md
+/scripts/evaluate-decision-alternatives.py
+/scripts/evaluate-jev-reference.py
+/scripts/summarize-decision-alternatives.py
+/scripts/summarize-jev-reference.py
+/.claude/
+/.codex/
+/handoffs/
+/screenshots/
+/reports/
+/conversations/
+/transcripts/
+**/HANDOFF*.md
+**/ESTADO*.md
+**/FILA*.md
