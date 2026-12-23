@@ -34,7 +34,7 @@ Set-StrictMode -Version Latest
 
 $script:Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $script:MaximumCliOutputBytes = 8MB
-$script:CliTimeoutMilliseconds = 30000
+$script:CliTimeoutMilliseconds = 180000
 $script:ExpectedScopes = @(
   'build_plan',
   'execute_plan',
@@ -399,7 +399,7 @@ function Invoke-CliProcess {
     $stderrTask = $process.StandardError.ReadToEndAsync()
     if (-not $process.WaitForExit($script:CliTimeoutMilliseconds)) {
       try { $process.Kill($true) } catch { }
-      throw 'The CLI command exceeded the 30 second acceptance timeout.'
+      throw 'The CLI command exceeded the 3 minute acceptance timeout.'
     }
     $stdout = $stdoutTask.GetAwaiter().GetResult()
     $stderr = $stderrTask.GetAwaiter().GetResult()

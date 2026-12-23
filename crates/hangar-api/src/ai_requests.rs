@@ -1527,6 +1527,7 @@ fn fail(db: &Db, request: &AgentActionRequest, reason: &str) -> Result<(), Strin
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use crate::ai_client_surface::made_up_conversations;
 
     /// True when a path is inside this process's temporary folder.
     pub(super) fn inside_temp(path: &str) -> bool {
@@ -5761,6 +5762,14 @@ mod tests {
         let mut saved = crate::project_review_ledger(&setup.state, project, None).unwrap();
         assert!(serde_json::to_string(&saved).unwrap().contains(TEXT));
 
+        // Asked for by the app, they come without the text, and without going through this
+        // PC's conversations: none of them was saved from one.
+        let seen = app_action(&setup, "project_review_ledger", args.clone()).unwrap();
+        assert_eq!(seen.as_array().unwrap().len(), saved.len(), "{seen}");
+        assert!(!seen.to_string().contains(TEXT), "{seen}");
+        assert!(seen.to_string().contains("a change of its own"), "{seen}");
+        assert_eq!(made_up_conversations::times_read(), 0);
+
         // Changes saved from a conversation the app didn't name are the person's to see.
         let mut talked = saved[0].change_set.clone();
         talked.files.retain(|file| file.path.contains("README"));
@@ -5770,6 +5779,42 @@ mod tests {
             .unwrap()
             .store_review_evidence(project, "C:/chats/theirs.jsonl", Some(1), &talked)
             .unwrap();
+        // Now one of them was: the app gets it only when the conversation is about its
+        // projects alone, and still without the text.
+        let from_git = seen;
+        let conversation = |linked: Vec<String>| hangar_core::SessionDiscoveryCandidate {
+            path: "C:/chats/theirs.jsonl".to_string(),
+            display_name: "A made-up conversation".to_string(),
+            source_kind: "test".to_string(),
+            source_label: "Test".to_string(),
+            session_kind: "chat".to_string(),
+            confidence: "high".to_string(),
+            linked_project_paths: linked,
+            linked_registered_project_ids: vec![project],
+            association: "cwd".to_string(),
+            modified_ms: None,
+        };
+        let here = folder.to_string_lossy().to_string();
+        let elsewhere = setup.root.join("not-given").to_string_lossy().to_string();
+        for (list, theirs) in [
+            (Vec::new(), 0),
+            (vec![conversation(vec![here.clone(), elsewhere])], 0),
+            (vec![conversation(vec![here])], 1),
+        ] {
+            made_up_conversations::set(list);
+            let seen = app_action(&setup, "project_review_ledger", args.clone()).unwrap();
+            assert_eq!(
+                seen.as_array().unwrap().len(),
+                from_git.as_array().unwrap().len() + theirs,
+                "{seen}"
+            );
+            assert_eq!(
+                seen.to_string().matches("theirs.jsonl").count() > 0,
+                theirs > 0
+            );
+            assert!(!seen.to_string().contains(TEXT), "{seen}");
+        }
+        assert_eq!(made_up_conversations::times_read(), 3);
         let recap = crate::project_recap(&setup.state, project, Vec::new()).unwrap();
         assert!(serde_json::to_string(&recap).unwrap().contains(TEXT));
         let recap = app_action(
@@ -5816,7 +5861,6 @@ mod tests {
         .unwrap();
         assert_eq!(found["hits"], json!([]), "{found}");
 
-        // Not through the action, which also lists this PC's conversations.
         for entry in &mut saved {
             crate::ai_client_surface::withhold_text_from_app(&mut entry.change_set, &folder);
         }

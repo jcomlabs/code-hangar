@@ -21,6 +21,11 @@ pub(crate) struct InvokeResult {
     pub warnings: Vec<String>,
 }
 
+/// How long a command waits for Code Hangar's answer. Reading a long history of AI
+/// conversations, or a person's answer to a Windows question, takes more than the few seconds
+/// that reaching the program does. The same wait as the MCP server's for a request.
+const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
 pub(crate) fn invoke(invocation: &Invocation) -> Result<InvokeResult, CliError> {
     let command = invocation.command.label();
     if let Some(data) = invocation.command.local_data() {
@@ -133,6 +138,9 @@ pub(crate) fn invoke(invocation: &Invocation) -> Result<InvokeResult, CliError> 
         ));
     }
 
+    let client = client
+        .with_answer_timeout(ANSWER_WAIT)
+        .map_err(|error| transport_error(command, error, Some(request_id.clone())))?;
     let mut request = SensitiveRequest(AgentRequest {
         protocol: PROTOCOL_VERSION.to_string(),
         request_id: request_id.clone(),

@@ -3545,12 +3545,14 @@ fn refuse_other_names_of(identity: &hangar_core::FileIdentity) -> Result<(), Str
     }
 }
 
-/// The AI conversations the person's conversation list shows now: the same inventory, with
-/// the options the person turned on (ones without a project, agents' chats) and no others.
-fn visible_sessions(
+/// The AI conversations on this PC, with or without the ones of no project and the agents'
+/// own. Finding them can take a long time.
+#[cfg(not(test))]
+fn conversations_on_this_pc(
     state: &AppState,
+    loose: bool,
+    agents: bool,
 ) -> Result<Vec<hangar_core::SessionDiscoveryCandidate>, String> {
-    let (loose, agents) = crate::session_view_options(state)?;
     Ok(crate::project_session_inventory(
         state,
         Some(0),
@@ -3560,6 +3562,49 @@ fn visible_sessions(
         Some(false),
     )?
     .sessions)
+}
+
+/// A test runs on somebody's PC: it sees only the conversations it made up.
+#[cfg(test)]
+fn conversations_on_this_pc(
+    _state: &AppState,
+    _loose: bool,
+    _agents: bool,
+) -> Result<Vec<hangar_core::SessionDiscoveryCandidate>, String> {
+    Ok(made_up_conversations::read())
+}
+
+#[cfg(test)]
+pub(crate) mod made_up_conversations {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static LIST: RefCell<Vec<hangar_core::SessionDiscoveryCandidate>> =
+            const { RefCell::new(Vec::new()) };
+        static TIMES_READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn set(list: Vec<hangar_core::SessionDiscoveryCandidate>) {
+        LIST.set(list);
+    }
+
+    pub(crate) fn times_read() -> usize {
+        TIMES_READ.get()
+    }
+
+    pub(super) fn read() -> Vec<hangar_core::SessionDiscoveryCandidate> {
+        TIMES_READ.set(TIMES_READ.get() + 1);
+        LIST.with_borrow(Clone::clone)
+    }
+}
+
+/// The AI conversations the person's conversation list shows now: the same inventory, with
+/// the options the person turned on (ones without a project, agents' chats) and no others.
+fn visible_sessions(
+    state: &AppState,
+) -> Result<Vec<hangar_core::SessionDiscoveryCandidate>, String> {
+    let (loose, agents) = crate::session_view_options(state)?;
+    conversations_on_this_pc(state, loose, agents)
 }
 
 /// A conversation the person's list shows now.
@@ -3730,17 +3775,9 @@ fn readable_sessions(
     agent: &AutomationAgentSummary,
     project_id: i64,
 ) -> Result<Vec<hangar_core::SessionDiscoveryCandidate>, String> {
-    let report = crate::project_session_inventory(
-        state,
-        Some(0),
-        Some(5_000),
-        Some(false),
-        Some(true),
-        Some(false),
-    )?;
+    let sessions = conversations_on_this_pc(state, false, true)?;
     let roots = crate::registered_roots_for_state(state)?;
-    Ok(report
-        .sessions
+    Ok(sessions
         .into_iter()
         .filter(|session| {
             crate::automation_history_session_is_authorized(agent, project_id, session, &roots)
@@ -5615,26 +5652,31 @@ fn run_action_now(
                 .ok_or_else(|| "That project is no longer in Code Hangar.".to_string())?;
             let root = std::path::Path::new(&project.path);
             let git_ref = format!("git:{}", project.path);
-            let readable = readable_sessions(state, agent, args.project_id)?;
-            let entries: Vec<_> = crate::project_review_ledger(
+            let mut entries = crate::project_review_ledger(
                 state,
                 args.project_id,
                 Some(args.limit.unwrap_or(50).clamp(1, 200)),
-            )?
-            .into_iter()
-            .filter(|entry| entry.project_id == args.project_id)
-            // Git, or a conversation of the app's projects alone; never a mixed conversation.
-            .filter(|entry| {
+            )?;
+            entries.retain(|entry| entry.project_id == args.project_id);
+            let from_git = |entry: &hangar_core::ReviewLedgerEntry| {
                 entry.source_ref.eq_ignore_ascii_case(&git_ref)
+            };
+            // Listing this PC's conversations can take a long time, so only when one is needed.
+            let readable = if entries.iter().all(from_git) {
+                Vec::new()
+            } else {
+                readable_sessions(state, agent, args.project_id)?
+            };
+            // Git, or a conversation of the app's projects alone; never a mixed conversation.
+            entries.retain(|entry| {
+                from_git(entry)
                     || readable
                         .iter()
                         .any(|session| session.path.eq_ignore_ascii_case(&entry.source_ref))
-            })
-            .map(|mut entry| {
+            });
+            for entry in &mut entries {
                 withhold_text_from_app(&mut entry.change_set, root);
-                entry
-            })
-            .collect();
+            }
             to_value(entries)
         }
         "mark_project_reviewed" => {
@@ -6940,7 +6982,10 @@ mod tests {
             serde_json::json!({ "projectId": mine, "path": "C:\\not-a-conversation.jsonl" }),
         )
         .unwrap_err();
-        assert!(!error.is_empty());
+        assert!(
+            error.contains("isn't one of this project's alone"),
+            "{error}"
+        );
         let error = act(
             "ai_review_change_set",
             serde_json::json!({ "projectId": mine, "sessionPaths": ["C:\\a.jsonl"], "sourceMode": "git" }),

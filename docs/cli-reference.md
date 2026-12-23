@@ -149,6 +149,7 @@ Standard output carries exactly one JSON document on one line, whether the comma
 ```
 
 - `status` is `ok`, `awaiting_human`, `processing`, `approved` or `rejected` when the command worked, and `failed` when it didn't.
+- When it worked, `data` can still be `null`: the answer is that there is nothing, for example a project you never marked as reviewed.
 - When it failed, `data` is `null` and `error` holds `code`, `message` and `retryable`.
 - `requestId` identifies this call. `clientRequestId` is the one the caller sent, if any.
 - Fields that could hold a token, a key, a password or the session's own address are removed from every answer.
@@ -174,7 +175,7 @@ Codes 10 to 13 are chosen from the words of Code Hangar's refusal, so a refusal 
 
 ## Limits
 
-- **15 seconds.** The command waits at most 15 seconds for each step of the exchange. An `app call` that runs a project check, waits for the person to answer Windows or waits for an AI can take longer. The command then exits with 22 while Code Hangar may still carry the action out. Check the result (`requests`, or read the item again) before you call it again.
+- **Waiting.** The command waits at most 15 seconds for each step of reaching Code Hangar and at most 90 seconds for its answer. An `app call` that runs a project check, waits for the person to answer Windows, waits for an AI or reads a long history of AI conversations can take longer. The command then exits with 22 while Code Hangar may still carry the action out. Check the result (`requests`, or read the item again) before you call it again.
 - A request is at most 1 MiB and an answer at most 4 MiB.
 - Code Hangar serves at most 16 local connections at once and closes any more.
 - An answer that says a request is waiting is not an approval. Follow it with `requests`.

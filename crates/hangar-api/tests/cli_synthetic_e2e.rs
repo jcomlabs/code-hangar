@@ -44,7 +44,7 @@ fn cli_wrapper_subprocess_inspects_and_queues_without_touching_the_source() {
     // Complete the already-known maintenance work on this temporary fixture so
     // the transport proof has deterministic latency. `AppState::open` still runs
     // the real bounded pass, in its production order before `ready`; this only
-    // makes that second pass a no-op and does not weaken the client's 15-second
+    // makes that second pass a no-op and does not weaken the client's
     // response deadline.
     db.run_startup_maintenance().unwrap();
 
@@ -126,6 +126,24 @@ fn cli_wrapper_subprocess_inspects_and_queues_without_touching_the_source() {
         "the profile must see only its granted project"
     );
     assert_eq!(visible_projects[0]["id"], PROJECT_ID);
+    assert_eq!(std::fs::metadata(&credential_path).unwrap().len(), 0);
+
+    // "Never" is an answer, not a broken one.
+    seed_one_child(&credential_path, token);
+    let reviewed = run_cli(
+        &roaming,
+        token,
+        &[
+            "app",
+            "call",
+            "project_review_checkpoint",
+            "--args",
+            &serde_json::json!({ "projectId": PROJECT_ID }).to_string(),
+        ],
+    );
+    assert_eq!(reviewed["ok"], true, "{reviewed:#}");
+    assert!(reviewed["data"].is_null(), "{reviewed:#}");
+    assert!(reviewed["error"].is_null(), "{reviewed:#}");
     assert_eq!(std::fs::metadata(&credential_path).unwrap().len(), 0);
 
     seed_one_child(&credential_path, token);

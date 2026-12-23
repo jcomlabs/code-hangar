@@ -169,6 +169,7 @@ pub struct LocalAgentClient {
     expected_server: LocalProcessIdentity,
     current_process: LocalProcessIdentity,
     io_timeout_ms: u32,
+    answer_timeout_ms: u32,
 }
 
 impl LocalAgentClient {
@@ -192,11 +193,23 @@ impl LocalAgentClient {
             expected_server,
             current_process,
             io_timeout_ms: DEFAULT_IO_TIMEOUT_MS,
+            answer_timeout_ms: DEFAULT_IO_TIMEOUT_MS,
         })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, LocalAgentTransportError> {
         self.io_timeout_ms = duration_millis(timeout)?;
+        self.answer_timeout_ms = self.io_timeout_ms;
+        Ok(self)
+    }
+
+    /// How long to wait for the answer once the request is in, when that is longer than
+    /// reaching the server may take.
+    pub fn with_answer_timeout(
+        mut self,
+        timeout: Duration,
+    ) -> Result<Self, LocalAgentTransportError> {
+        self.answer_timeout_ms = duration_millis(timeout)?;
         Ok(self)
     }
 
@@ -238,11 +251,13 @@ impl LocalAgentClient {
             self.io_timeout_ms,
             "request write",
         )?;
+        // This copy holds the access token, and the answer can take a while.
+        drop(encoded);
 
         let response_bytes = overlapped_read_message(
             pipe.raw(),
             MAX_RESPONSE_BYTES,
-            self.io_timeout_ms,
+            self.answer_timeout_ms,
             "response read",
         )?;
         let response: AgentResponse =

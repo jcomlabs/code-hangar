@@ -270,8 +270,10 @@ impl AgentResponse {
         }) {
             return Err("The response error has invalid bounds or characters.".to_string());
         }
+        // "Nothing" is an answer too, and it arrives as a null result, which reads the same as
+        // no result at all.
         match (self.ok, self.result.is_some(), self.error.is_some()) {
-            (true, true, false) | (false, false, true) => Ok(()),
+            (true, _, false) | (false, false, true) => Ok(()),
             _ => Err("The response success/error fields are inconsistent.".to_string()),
         }
     }
@@ -607,6 +609,57 @@ mod tests {
         assert_eq!(error.code(), "peer_identity_rejected");
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_response_is_either_an_answer_or_an_error() {
+        let read = |ok: bool, result: Value, error: Value| {
+            serde_json::from_value::<AgentResponse>(serde_json::json!({
+                "protocol": PROTOCOL_VERSION,
+                "requestId": "answer-1",
+                "ok": ok,
+                "result": result,
+                "error": error,
+            }))
+            .unwrap()
+            .validate_wire()
+        };
+        assert!(read(true, serde_json::json!([]), Value::Null).is_ok());
+        assert!(read(true, Value::Null, Value::Null).is_ok());
+        assert!(read(false, Value::Null, serde_json::json!("No.")).is_ok());
+        assert!(read(true, Value::Null, serde_json::json!("No.")).is_err());
+        assert!(read(false, serde_json::json!([]), serde_json::json!("No.")).is_err());
+        assert!(read(false, Value::Null, Value::Null).is_err());
+    }
+
+    /// Reaching the program and waiting for what it answers are two waits: some answers take
+    /// longer to work out than any program that is there takes to pick up the call.
+    #[cfg(all(windows, feature = "agent_automation"))]
+    #[test]
+    fn client_waits_longer_for_an_answer_than_for_the_connection() {
+        let handler: RequestHandler = Arc::new(|request| {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            AgentResponse::success(request.request_id.clone(), Value::Null)
+        });
+        let endpoint_id = random_token(16).unwrap();
+        let server = LocalAgentServer::start(&endpoint_id, handler).unwrap();
+        let client = LocalAgentClient::new(server.endpoint(), server.process_identity().clone())
+            .unwrap()
+            .with_timeout(std::time::Duration::from_millis(200))
+            .unwrap()
+            .with_answer_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let response = client
+            .call(&AgentRequest {
+                protocol: PROTOCOL_VERSION.to_string(),
+                request_id: "slow-nothing".to_string(),
+                token: None,
+                method: AgentMethod::Status,
+                params: Value::Null,
+            })
+            .unwrap();
+        assert!(response.ok);
+        assert_eq!(response.result.unwrap_or(Value::Null), Value::Null);
     }
 
     #[cfg(all(windows, feature = "agent_automation"))]
