@@ -157,6 +157,13 @@ pub fn ai_caused_questions() -> bool {
     AI_CAUSED_QUESTIONS.with(std::cell::Cell::get)
 }
 
+/// Whether what this thread says goes to an AI app (the mark [`AiCausedQuestions`] keeps):
+/// then a refusal names no folder and no project, since the app may not have been given it.
+/// The mark is per thread: work that moves to another thread begins it again there.
+pub fn answering_ai_app() -> bool {
+    ai_caused_questions()
+}
+
 /// The name of the AI app that caused the questions this thread shows now, when known
 /// (raw: a question shows it through its own safe-text filter).
 pub fn ai_causing_app() -> Option<String> {
@@ -1480,6 +1487,10 @@ pub struct SessionFileChange {
     /// means no project-root-authorized comparison was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality: Option<SessionFileReality>,
+    /// Set in saved Git changes when the file had other names (hard links) as they were saved: its
+    /// text may be of another project's file, and the disk can't say so once the link is gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had_other_names: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

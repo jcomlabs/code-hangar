@@ -1142,6 +1142,8 @@ export interface SessionFileChange {
   addedLines: number;
   removedLines: number;
   reality?: SessionFileReality | null;
+  /** Set in saved Git changes: the file had other names (hard links) when they were saved. */
+  hadOtherNames?: boolean;
 }
 
 export interface SessionFileReality {

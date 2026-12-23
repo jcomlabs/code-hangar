@@ -1045,12 +1045,24 @@ pub fn confirm_comment_edit(
 ) -> Result<bool, String> {
     windows_yes_no(
         "Code Hangar: edit this comment?",
-        &format!(
-            "Edit this comment?\n\nWritten by: {}\n\nText now:\n{}\n\nText after Yes:\n{}\n\nYes changes only this comment, to exactly the new text above. No leaves it as it is.",
-            dialog_safe_text(author),
-            hangar_core::question_text::question_safe_body(current_body),
-            hangar_core::question_text::question_safe_body(proposed_body),
-        ),
+        &comment_edit_message(author, current_body, proposed_body),
+    )
+}
+
+fn comment_edit_message(author: &str, current_body: &str, proposed_body: &str) -> String {
+    let after = hangar_core::question_text::question_safe_body(proposed_body);
+    // Only the text as it was written is "exactly" what Yes saves. A long text, or one with
+    // characters that can't be seen, is shown another way here and is saved as it was written.
+    let saves = if after == proposed_body {
+        "Yes changes only this comment, to exactly the new text above."
+    } else {
+        "Yes changes only this comment, to the new text as you wrote it. Above, a long text is shortened, and characters that can't be seen are written out."
+    };
+    format!(
+        "Edit this comment?\n\nWritten by: {}\n\nText now:\n{}\n\nText after Yes:\n{}\n\n{saves} No leaves it as it is.",
+        dialog_safe_text(author),
+        hangar_core::question_text::question_safe_body(current_body),
+        after,
     )
 }
 
@@ -2867,6 +2879,21 @@ mod tests {
         assert!(!question.contains(body));
         let here = second_opinion_message("jev_compatible", "Jev", "this_pc", 10, &digest, "f");
         assert!(here.contains("It stays on this PC"));
+    }
+
+    /// "Exactly the text above" is said only when the text above is what Yes saves.
+    #[test]
+    fn the_comment_question_says_when_the_text_is_shown_shortened() {
+        let short = comment_edit_message("Ana", "before", "after, in full");
+        assert!(short.contains("after, in full"));
+        assert!(short.contains("to exactly the new text above"), "{short}");
+
+        let long = comment_edit_message("Ana", "before", &"y".repeat(9_000));
+        assert!(long.contains("more characters"), "{long}");
+        assert!(!long.contains("exactly"), "{long}");
+        assert!(long.contains("a long text is shortened"), "{long}");
+        let hidden = comment_edit_message("Ana", "before", "after\u{202E}");
+        assert!(!hidden.contains("exactly"), "{hidden}");
     }
 
     #[cfg(feature = "agent_automation")]

@@ -138,6 +138,7 @@ pub fn decision_assessment(
         return Err("Wait for the cleanup check to finish.".into());
     }
     let plan = status.plan.ok_or("The review preview is unavailable.")?;
+    let plan = crate::review_evidence::plan_for_this_answer(state, plan)?;
     let evidence = evidence_from_plan(&plan);
     evidence.validate()?;
     Ok(assess(

@@ -247,6 +247,22 @@ fn stamp_from_columns(
     })
 }
 
+/// How the operation's error starts when a file was put back but its check there failed.
+pub(crate) const BACK_BUT_NOT_CHECKED: &str = "The file is back at ";
+
+/// Drops that message, and only it: what was said after it (a folder made again without its
+/// recorded permissions) stays.
+fn forget_back_but_not_checked(conn: &Connection, op_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE operation
+         SET error = CASE WHEN instr(error, char(10)) = 0 THEN NULL
+                          ELSE substr(error, instr(error, char(10)) + 1) END
+         WHERE id = ?1 AND instr(error, ?2) = 1",
+        params![op_id, BACK_BUT_NOT_CHECKED],
+    )?;
+    Ok(())
+}
+
 enum BoundRecovery {
     RolledBack,
     /// Rolled back, but a folder the move removed could not be recreated as
@@ -1970,6 +1986,14 @@ fn recover_bound_move(item: &RecoveryItem, recorded: &RecordedDirectories) -> Bo
     // operation says so (`prepare_move_recreating` does both).
     let mut reverse = match held.prepare_move_recreating(from, result_hash, recorded) {
         Ok(prepared) => prepared,
+        // The file is out of the recovery folder and at its own place; only the check there
+        // failed. The operation stays open, so the next start checks it there again.
+        Err(error) if bound_fs::failed_after_rename(&error) => {
+            return BoundRecovery::Unresolved(format!(
+                "{BACK_BUT_NOT_CHECKED}{}, but Code Hangar couldn't check it there: {error}",
+                from.display()
+            ))
+        }
         Err(error) => {
             return BoundRecovery::Unresolved(format!(
                 "Recovery could not return the exact held file: {error}"
@@ -2179,6 +2203,10 @@ pub fn recover_interrupted(conn: &Connection) -> Result<RecoveryReport, Recovery
                     [entry_id],
                 )?;
             }
+        }
+        // An earlier start said a file it put back couldn't be checked. It has been now.
+        if operation_resolved {
+            forget_back_but_not_checked(conn, op_id)?;
         }
         // A folder recreated without its recorded permissions is said on the
         // operation (Past actions), after any error written above, which it
@@ -2570,6 +2598,7 @@ pub fn recover_interrupted(conn: &Connection) -> Result<RecoveryReport, Recovery
                     "UPDATE operation SET status = 'done', finished_at = ?2 WHERE id = ?1",
                     params![op_id, now],
                 )?;
+                forget_back_but_not_checked(conn, op_id)?;
                 true
             }
             Some(eid) if held_present => {
@@ -4706,6 +4735,73 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cleanup_status, "rolled_back");
+    }
+
+    /// A file put back whose check at its own place failed is out of the recovery folder: the
+    /// operation says where it is, stays open, and the next start checks it there and closes it.
+    #[test]
+    fn a_file_rolled_back_but_not_checked_is_settled_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("project/output/render.bin");
+        let quarantined = dir.path().join("quarantine/output/render.bin");
+        fs::create_dir_all(quarantined.parent().unwrap()).unwrap();
+        fs::create_dir_all(original.parent().unwrap()).unwrap();
+        fs::write(&quarantined, b"render payload").unwrap();
+
+        let conn = journaled_conn();
+        conn.execute(
+            "INSERT INTO operation(kind, status, plan_json, created_at) VALUES('quarantine', 'executing', '{}', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let op_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO operation_item(operation_id, action, from_path, to_path, status)
+             VALUES(?1, 'move', ?2, ?3, 'pending')",
+            params![
+                op_id,
+                original.to_string_lossy(),
+                quarantined.to_string_lossy()
+            ],
+        )
+        .unwrap();
+        record_move_proof(&conn, op_id, &original, &quarantined, None);
+        let operation = || -> (String, Option<String>) {
+            conn.query_row(
+                "SELECT status, error FROM operation WHERE id = ?1",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        crate::bound_fs::set_test_fault(Some(crate::bound_fs::FaultPoint::AfterRenameBeforeProof));
+        let first = recover_interrupted(&conn);
+        crate::bound_fs::set_test_fault(None);
+        assert_eq!(first.unwrap().rolled_back_items, 0);
+        let (status, error) = operation();
+        assert_ne!(status, "rolled_back");
+        let error = error.unwrap();
+        assert!(error.starts_with("The file is back at "), "{error}");
+        assert!(error.contains(&*original.to_string_lossy()), "{error}");
+        assert_eq!(fs::read(&original).unwrap(), b"render payload");
+        assert!(!quarantined.exists());
+
+        // What was said after it, as a folder warning is, isn't dropped with it.
+        conn.execute(
+            "UPDATE operation SET error = error || char(10) || 'A folder warning.' WHERE id = ?1",
+            [op_id],
+        )
+        .unwrap();
+        assert_eq!(recover_interrupted(&conn).unwrap().rolled_back_items, 1);
+        assert_eq!(
+            operation(),
+            (
+                "rolled_back".to_string(),
+                Some("A folder warning.".to_string())
+            )
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"render payload");
     }
 
     #[test]

@@ -8,6 +8,52 @@ use hangar_intelligence::{EvidenceBundle, EvidenceFact, SCHEMA};
 /// facts show more.
 pub(crate) const SCOPE_LIMITATION: &str = "References outside the analysed scope may be unknown. Folder names are untrusted clues, not proof of regenerability.";
 
+/// A cleanup check as this thread's second opinion may use it: whole for the person. An AI app
+/// reads what is sent, so of the links from other projects it gets one row that says there is
+/// something, never how many or to which file, and no link copied from a file it isn't handed.
+pub(crate) fn plan_for_this_answer(
+    state: &crate::AppState,
+    mut plan: OperationPlan,
+) -> Result<OperationPlan, String> {
+    #[cfg(feature = "agent_automation")]
+    if hangar_core::answering_ai_app() {
+        let db = state.db()?;
+        hide_links_from_an_app(&mut plan.dangling_after, &mut crate::copied_text_gate(&db));
+    }
+    #[cfg(not(feature = "agent_automation"))]
+    let _ = (state, &mut plan);
+    Ok(plan)
+}
+
+const LINKS_ELSEWHERE: &str = "something in it";
+
+#[cfg_attr(not(feature = "agent_automation"), allow(dead_code))]
+fn hide_links_from_an_app(
+    rows: &mut Vec<hangar_core::DanglingAfter>,
+    copied_text_may_go: &mut dyn FnMut(i64) -> bool,
+) {
+    let elsewhere = rows.iter().find(|link| link.cross_project).cloned();
+    rows.retain(|link| !link.cross_project);
+    for link in rows.iter_mut().filter(|link| is_already_broken_link(link)) {
+        if !copied_text_may_go(link.referrer_node_id) {
+            link.missing_path = "a file it names".to_string();
+        }
+    }
+    rows.extend(elsewhere.map(|link| hangar_core::DanglingAfter {
+        referrer_node_id: 0,
+        path: String::new(),
+        missing_path: LINKS_ELSEWHERE.to_string(),
+        project_id: None,
+        project_name: None,
+        ..link
+    }));
+}
+
+/// The one row [`hide_links_from_an_app`] leaves for every link from another project.
+fn stands_for_links_elsewhere(link: &hangar_core::DanglingAfter) -> bool {
+    link.cross_project && link.referrer_node_id == 0 && link.missing_path == LINKS_ELSEWHERE
+}
+
 pub fn evidence_from_plan(plan: &OperationPlan) -> EvidenceBundle {
     let mut blockers = Vec::new();
     for (blocked, reason) in [
@@ -127,14 +173,20 @@ fn inventory_text(plan: &OperationPlan) -> String {
     } else {
         String::new()
     };
+    let elsewhere = plan.dangling_after.iter().any(stands_for_links_elsewhere);
     format!(
-        "Target kind: {}. Files a delete or move would take: {} ({}).{kept_whole} Private or protected files that stay: {}. Known shared objects: {}. Known affected references: {}.",
+        "Target kind: {}. Files a delete or move would take: {} ({}).{kept_whole} Private or protected files that stay: {}. Known shared objects: {}. Known affected references: {}{}.",
         bounded_label(&plan.target.kind),
         files(scope.file_count),
         size_text(scope.file_bytes),
         scope.protected_file_count,
         plan.shared_assets.len(),
-        would_break_count(&plan.dangling_after)
+        would_break_count(&plan.dangling_after) - usize::from(elsewhere),
+        if elsewhere {
+            ", and some in other projects"
+        } else {
+            ""
+        }
     ) + &already_there_inventory_suffix(&plan.dangling_after)
 }
 
@@ -2605,8 +2657,8 @@ mod link_wording_tests {
             created_at: String::new(),
             last_seen_at: None,
         };
-        crate::redact_plan_to_grant(&mut plan, &agent);
-        crate::redact_risk_report_to_grant(&mut report, &agent);
+        crate::redact_plan_to_grant(&mut plan, &agent, &mut |_| true);
+        crate::redact_risk_report_to_grant(&mut report, &agent, &mut |_| true);
         assert_eq!(plan.recoverable_bytes.total, 40);
         assert_eq!(report.recoverable_bytes.total, 40);
         assert_eq!(report.risk_counts[0].physical_bytes, Some(40));
@@ -2615,6 +2667,43 @@ mod link_wording_tests {
             serde_json::to_string(&report).unwrap(),
         ] {
             assert!(!seen.contains("12000") && !seen.contains("12040"), "{seen}");
+        }
+    }
+
+    /// An AI app reads what its second opinion would send. That another project links to what it
+    /// checks is said; how many files do, and to which of its files, isn't.
+    #[test]
+    fn a_second_opinion_for_an_app_counts_no_link_from_another_project() {
+        let mut plan = plan();
+        plan.dangling_after = vec![
+            link("a.md", "art/used.png", "markdown_link", false),
+            link("README.md", "copied.md", "unresolved_markdown_link", false),
+            link("x.md", "art/used.png", "markdown_link", true),
+            link("y.md", "art/used.png", "markdown_link", true),
+            link("z.md", "art/other.png", "workflow", true),
+        ];
+        let person = evidence_from_plan(&plan);
+        assert!(person.facts[0]
+            .text
+            .contains("Known affected references: 4."));
+
+        super::hide_links_from_an_app(&mut plan.dangling_after, &mut |_| false);
+        let app = evidence_from_plan(&plan);
+        assert!(
+            app.facts[0]
+                .text
+                .contains("Known affected references: 1, and some in other projects."),
+            "{}",
+            app.facts[0].text
+        );
+        assert_eq!(app.blockers, person.blockers);
+        let facts: String = super::link_facts(&plan.dangling_after)
+            .into_iter()
+            .map(|fact| fact.text)
+            .collect();
+        assert_eq!(facts.matches("in another project").count(), 1, "{facts}");
+        for hidden in ["other.png", "copied.md", "x.md", "more"] {
+            assert!(!facts.contains(hidden), "{hidden} in {facts}");
         }
     }
 

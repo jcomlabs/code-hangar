@@ -3505,7 +3505,10 @@ mod tests {
         };
         assert!(file(&agent, "comment_add").is_ok());
         let error = file(&agent, "pin_item").unwrap_err();
-        assert!(error.contains("Bigger changes is off"), "{error}");
+        assert!(
+            error.contains("\"Let AI apps make changes\" is off"),
+            "{error}"
+        );
         db.set_comment_write_enabled(false).unwrap();
         let error = file(&agent, "comment_add").unwrap_err();
         assert!(
@@ -3911,6 +3914,7 @@ mod tests {
             removed_lines: 0,
             edits: vec![edit()],
             reality: None,
+            had_other_names: false,
         };
         let mut change_set = crate::session_changes::unsupported_change_set("chat.jsonl".into());
         change_set.files = vec![
@@ -5294,5 +5298,554 @@ mod tests {
         ));
         assert_eq!(status(&setup, asked), "approved");
         hangar_ai::vault::fake_vault_reset();
+    }
+
+    const EVERY_READ: &[&str] = &[
+        "read_structure",
+        "read_body",
+        "read_graph",
+        "build_plan",
+        "execute_plan",
+    ];
+
+    /// The same Code Hangar, seen by an app given only these projects.
+    fn seen_with(mut setup: Setup, project_ids: &[i64]) -> Setup {
+        setup.token = "only-these-projects-token".to_string();
+        setup
+            .state
+            .db()
+            .unwrap()
+            .automation_register(
+                "Another test AI app",
+                &crate::automation_token_hash(&setup.token),
+                &EVERY_READ
+                    .iter()
+                    .map(|scope| scope.to_string())
+                    .collect::<Vec<_>>(),
+                project_ids,
+            )
+            .unwrap();
+        setup
+    }
+
+    fn item(setup: &Setup, project_id: i64, path: &str) -> i64 {
+        setup
+            .state
+            .db()
+            .unwrap()
+            .nav_node_for_relative_path(project_id, path)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Links are worked out over every folder, so one folder's unfinished scan stops a check of
+    /// any project. An app is told that, and never which folder: it can be a project it wasn't
+    /// given. The person is told which.
+    #[test]
+    fn an_unfinished_folder_elsewhere_isnt_named_to_an_app() {
+        let setup = setup();
+        let project = setup.project_id;
+        let setup = seen_with(setup, &[project]);
+        setup.state.run_ai_actions_here();
+        let elsewhere = setup.root.join("Withheld client name");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("x.md"), "x").unwrap();
+        roots_add(&setup.state, elsewhere.to_string_lossy().into_owned()).unwrap();
+        let note = item(&setup, project, "docs/a.md");
+        let check = json!({ "nodeId": note, "actionLabel": "Review" });
+
+        let mut told = Vec::new();
+        for (action, args) in [
+            ("operation_plan_build", check.clone()),
+            ("risk_report_build_for_target", check.clone()),
+            ("project_graph_map", json!({ "projectId": project })),
+            ("node_recoverable_summary", json!({ "nodeId": note })),
+            (
+                "project_recoverable_summary",
+                json!({ "projectId": project }),
+            ),
+        ] {
+            told.push((action, app_action(&setup, action, args).unwrap_err()));
+        }
+        told.push((
+            "node_relationships",
+            file(
+                &setup,
+                hangar_agent::AgentMethod::NodeRelationships,
+                json!({ "projectId": project, "nodeId": note }),
+            )
+            .unwrap_err(),
+        ));
+        told.push((
+            "cleanup_inspect",
+            file(
+                &setup,
+                hangar_agent::AgentMethod::CleanupInspect,
+                json!({
+                    "targetNodeId": note,
+                    "actionLabel": "Review",
+                    "operationClass": "backup_protected",
+                }),
+            )
+            .unwrap_err(),
+        ));
+
+        // In the background too, whether the app or the person started the check.
+        let finished = |job: &str| {
+            let started = Instant::now();
+            loop {
+                let status =
+                    app_action(&setup, "operation_plan_status", json!({ "jobId": job })).unwrap();
+                if status["state"] != "running" {
+                    return status.to_string();
+                }
+                assert!(started.elapsed() < Duration::from_secs(60), "{status}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let own = app_action(&setup, "operation_plan_start", check).unwrap();
+        let own = own["jobId"].as_str().unwrap();
+        told.push(("operation_plan_start", finished(own)));
+        // Kept so already, not only as this answer reads it.
+        let kept = crate::operation_plan_status(&setup.state, own.to_string()).unwrap();
+        told.push(("the app's check as kept", kept.error.unwrap()));
+        let persons =
+            crate::operation_plan_start(&setup.state, note, "Review".to_string(), None).unwrap();
+        told.push(("the person's check", finished(&persons)));
+
+        for (action, text) in &told {
+            assert!(!text.contains("Withheld client name"), "{action}: {text}");
+            assert!(
+                text.contains("one of its folders isn't fully read"),
+                "{action}: {text}"
+            );
+        }
+        let person = crate::node_recoverable_summary(&setup.state, note).unwrap_err();
+        assert!(person.contains("Withheld client name"), "{person}");
+        let own_job = crate::operation_plan_status(&setup.state, persons)
+            .unwrap()
+            .error
+            .unwrap();
+        assert!(own_job.contains("Withheld client name"), "{own_job}");
+    }
+
+    /// A folder chosen for an app's backups or moves can come to be inside a project later. The
+    /// app is told so, and never which: it may not have been given it. The person is told.
+    #[test]
+    fn a_project_added_around_the_backup_folder_isnt_named_to_an_app() {
+        let setup = setup();
+        let folder = item(&setup, setup.project_id, "docs");
+        let withheld = setup.root.join("Withheld client name");
+        let kept = withheld.join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        set_ai_request_folder(&setup.state, "backup_folder", &kept.to_string_lossy()).unwrap();
+        std::fs::write(withheld.join("a.md"), "a\n").unwrap();
+        add_and_scan(&setup.state, &withheld);
+        let db = setup.state.db().unwrap();
+
+        let person = backup_now(&setup.state, &db, folder).unwrap_err();
+        assert!(person.contains("Withheld client name"), "{person}");
+        setup.state.run_ai_actions_here();
+        let told =
+            app_action(&setup, "mutation_backup_start", json!({ "nodeId": folder })).unwrap_err();
+        assert!(!told.contains("Withheld client name"), "{told}");
+        assert!(
+            told.contains("one of the projects in Code Hangar"),
+            "{told}"
+        );
+
+        let plan =
+            crate::operation_plan_build(&setup.state, folder, "Move".to_string(), None).unwrap();
+        let moving = || {
+            crate::ensure_new_recovery_folder_allowed(&setup.state, &plan, &kept.to_string_lossy())
+                .unwrap_err()
+        };
+        // The folder itself is the app's to know; whose it now is, isn't.
+        let person = moving();
+        assert!(
+            person.contains("Withheld client name, so a later"),
+            "{person}"
+        );
+        let told = {
+            let _app = hangar_core::AiCausedQuestions::begin_for_app("Test");
+            moving()
+        };
+        assert!(
+            told.contains("one of the projects in Code Hangar, so a later"),
+            "{told}"
+        );
+    }
+
+    /// What's elsewhere counts for the person's check. An app learns that something elsewhere
+    /// links here, and neither how many files do nor the size of what is there.
+    #[test]
+    fn an_app_gets_no_size_and_no_count_from_projects_it_wasnt_given() {
+        let setup = setup();
+        let project = setup.project_id;
+        let elsewhere = setup.root.join("withheld-project");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("big.png"), vec![7u8; 123_456]).unwrap();
+        for name in ["one.md", "two.md", "three.md"] {
+            std::fs::write(elsewhere.join(name), "![a](../old-project/art/used.png)\n").unwrap();
+        }
+        let art = setup.root.join("old-project").join("art");
+        std::fs::create_dir_all(&art).unwrap();
+        std::fs::write(art.join("used.png"), vec![1u8; 2_000]).unwrap();
+        std::fs::write(
+            art.join("uses.md"),
+            "![big](../../withheld-project/big.png)\n",
+        )
+        .unwrap();
+        add_and_scan(&setup.state, &elsewhere);
+        let job = scan_start(&setup.state, None, Some("balanced".to_string())).unwrap();
+        wait_for_scan(&setup.state, job);
+        let setup = seen_with(setup, &[project]);
+        let folder = item(&setup, project, "art");
+        let used = item(&setup, project, "art/used.png");
+
+        // The person's own check, so the numbers below are known to be there to leave out.
+        let plan =
+            crate::operation_plan_build(&setup.state, folder, "Review".to_string(), None).unwrap();
+        assert!(plan.recoverable_bytes.orphaned_on_removal > 100_000);
+        let person = crate::node_recoverable_summary(&setup.state, folder).unwrap();
+        assert!(person.recoverable_bytes.orphaned_on_removal > 100_000);
+        let status = crate::node_orphan_status(&setup.state, project, used).unwrap();
+        assert_eq!(status.incoming_references, 3);
+
+        for (action, args) in [
+            ("node_recoverable_summary", json!({ "nodeId": folder })),
+            (
+                "project_recoverable_summary",
+                json!({ "projectId": project }),
+            ),
+        ] {
+            let summary = app_action(&setup, action, args).unwrap();
+            assert_eq!(summary["recoverableBytes"]["orphanedOnRemoval"], 0);
+            assert_eq!(
+                summary["recoverableBytes"]["total"], summary["recoverableBytes"]["owned"],
+                "{action}: {summary}"
+            );
+        }
+
+        let status = app_action(
+            &setup,
+            "node_orphan_status",
+            json!({ "projectId": project, "nodeId": used }),
+        )
+        .unwrap();
+        assert_eq!(status["incomingReferences"], 0, "{status}");
+        assert_eq!(status["isCandidate"], false, "{status}");
+        assert_eq!(
+            status["reason"],
+            "Something links to this file in projects this app wasn't given."
+        );
+
+        let check = json!({ "nodeId": folder, "actionLabel": "Review" });
+        let sure = |summary: &Value| -> u64 {
+            ["high", "medium", "low", "unknown"]
+                .iter()
+                .map(|level| summary[level].as_u64().unwrap())
+                .sum()
+        };
+        let seen = app_action(&setup, "operation_plan_build", check.clone()).unwrap();
+        let rows = ["items", "sharedAssets", "danglingAfter"]
+            .iter()
+            .map(|list| seen[list].as_array().unwrap().len() as u64)
+            .sum::<u64>();
+        assert_eq!(sure(&seen["confidenceSummary"]), rows, "{seen}");
+        let whole = serde_json::to_value(&plan.confidence_summary).unwrap();
+        assert!(sure(&whole) > rows, "{whole}");
+        let report = app_action(&setup, "risk_report_build_for_target", check.clone()).unwrap();
+        assert_eq!(sure(&report["confidenceSummary"]), rows, "{report}");
+
+        // What a second opinion on it would send says the same to the app, and all to the person.
+        #[cfg(feature = "online_ai")]
+        {
+            // Jev at TypeSafe, as saved in Settings; nothing is sent.
+            let settings = json!({
+                "source": "jev",
+                "jev": { "runsAt": "typesafe", "address": "", "model": "" },
+            });
+            crate::decision_provider_set(&setup.state, serde_json::from_value(settings).unwrap())
+                .unwrap();
+            setup.state.run_ai_actions_here();
+            let job = app_action(&setup, "operation_plan_start", check).unwrap();
+            let job = job["jobId"].as_str().unwrap().to_string();
+            let started = Instant::now();
+            while crate::operation_plan_status(&setup.state, job.clone())
+                .unwrap()
+                .state
+                == "running"
+            {
+                assert!(started.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let sent = app_action(
+                &setup,
+                "decision_provider_preview",
+                json!({ "planJobId": job }),
+            )
+            .unwrap();
+            let sent = sent["requestBody"].as_str().unwrap();
+            assert!(
+                sent.contains("Known affected references: 0, and some in other projects"),
+                "{sent}"
+            );
+            assert_eq!(
+                sent.matches("a file in another project").count(),
+                1,
+                "{sent}"
+            );
+            let person = crate::decision_provider_preview_in(
+                &setup.state,
+                &crate::DecisionContext::CleanupCheck { plan_job_id: job },
+                None,
+            )
+            .unwrap()
+            .request_body;
+            assert!(person.contains("Known affected references: 3."), "{person}");
+        }
+    }
+
+    /// A file with another name (a hard link) may also be a file of a project the app wasn't
+    /// given. None of its text reaches the app by any way that reads it: the changes in Git, the
+    /// project's card, its checks, or what its own AI would be sent. The person's stay whole.
+    #[test]
+    fn the_text_of_a_file_with_another_name_reaches_an_app_by_no_other_way() {
+        const TEXT: &str = "WORDS OF ANOTHER PROJECT";
+        let setup = setup();
+        let project = setup.project_id;
+        let folder = setup.root.join("old-project");
+        let elsewhere = setup.root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        for (name, body) in [
+            ("README.md", format!("# {TEXT}\n\nA first paragraph with {TEXT}, long enough to be shown on the project's card.\n")),
+            ("AGENTS.md", format!("# Notes\n\n{TEXT}\n")),
+            ("package.json", format!("{{\"scripts\":{{\"dev\":\"{TEXT}\",\"test\":\"{TEXT}\"}}}}\n")),
+            ("linked.md", format!("[{TEXT}](docs/a.md)\n\n[x](<{TEXT}.md>)\n")),
+        ] {
+            std::fs::write(elsewhere.join(name), body).unwrap();
+            std::fs::write(folder.join(name), "{}\n").unwrap();
+        }
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&folder)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", "first"]);
+        std::fs::write(folder.join("notes.txt"), "a change of its own\n").unwrap();
+        let mut model = format!(
+            "{{\"__metadata__\":{{\"title\":\"{TEXT}\"}},\"w\":{{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[0,2]}}}}"
+        )
+        .into_bytes();
+        let mut header = (model.len() as u64).to_le_bytes().to_vec();
+        header.append(&mut model);
+        std::fs::write(elsewhere.join("m.safetensors"), &header).unwrap();
+        std::fs::hard_link(
+            elsewhere.join("m.safetensors"),
+            folder.join("m.safetensors"),
+        )
+        .unwrap();
+        for name in ["README.md", "AGENTS.md", "package.json", "linked.md"] {
+            std::fs::remove_file(folder.join(name)).unwrap();
+            std::fs::hard_link(elsewhere.join(name), folder.join(name)).unwrap();
+        }
+        let job = scan_start(&setup.state, None, Some("balanced".to_string())).unwrap();
+        wait_for_scan(&setup.state, job);
+        let setup = seen_with(setup, &[project]);
+        setup.state.run_ai_actions_here();
+        let args = json!({ "projectId": project });
+
+        for (action, args) in [
+            ("project_git_change_set", args.clone()),
+            (
+                "project_recap",
+                json!({ "projectId": project, "sessionPaths": [] }),
+            ),
+        ] {
+            let changes = app_action(&setup, action, args).unwrap();
+            assert!(!changes.to_string().contains(TEXT), "{action}: {changes}");
+            // A change in a file of its own is still shown, line by line.
+            assert!(
+                changes.to_string().contains("a change of its own"),
+                "{changes}"
+            );
+            let readme = changes["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|file| file["path"].as_str().unwrap().ends_with("README.md"))
+                .unwrap();
+            assert_eq!(readme["edits"], json!([]), "{readme}");
+            assert_eq!(readme["addedLines"], 0, "{readme}");
+            assert!(
+                readme["reality"]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("other names"),
+                "{readme}"
+            );
+        }
+        let card = app_action(&setup, "project_context_summary", args.clone()).unwrap();
+        assert!(!card.to_string().contains(TEXT), "{card}");
+        assert!(!card.to_string().contains("npm run"), "{card}");
+        assert!(card.to_string().contains("README.md"), "{card}");
+        let checks = app_action(&setup, "project_checks_detect", args.clone()).unwrap_err();
+        assert!(checks.contains("other names"), "{checks}");
+        #[cfg(feature = "online_ai")]
+        {
+            let sent = {
+                let _app = hangar_core::AiCausedQuestions::begin_for_app("Test");
+                crate::project_ai_summary_context(&setup.state, project).unwrap()
+            };
+            assert!(!sent.contains(TEXT), "{sent}");
+            let persons = crate::project_ai_summary_context(&setup.state, project).unwrap();
+            assert!(persons.contains(TEXT), "{persons}");
+        }
+
+        // What the file wrote as its links: their words, and a link that leads nowhere.
+        let (note, linked) = (
+            item(&setup, project, "docs/a.md"),
+            item(&setup, project, "linked.md"),
+        );
+        for node in [note, linked] {
+            let own = crate::node_relationships(&setup.state, project, node).unwrap();
+            let own = serde_json::to_string(&own).unwrap();
+            assert!(own.contains(TEXT), "{own}");
+            let links = file(
+                &setup,
+                hangar_agent::AgentMethod::NodeRelationships,
+                json!({ "projectId": project, "nodeId": node }),
+            )
+            .unwrap();
+            assert!(!links.to_string().contains(TEXT), "{links}");
+            assert!(links.to_string().contains("markdown"), "{links}");
+        }
+        // And what a model file says of itself in the project's map.
+        let own = crate::project_graph_map(&setup.state, project, None).unwrap();
+        assert!(serde_json::to_string(&own).unwrap().contains(TEXT));
+        let map = app_action(&setup, "project_graph_map", args.clone()).unwrap();
+        assert!(!map.to_string().contains(TEXT), "{map}");
+        assert!(map.to_string().contains("m.safetensors"), "{map}");
+
+        let check = json!({ "nodeId": linked, "actionLabel": "Review" });
+        let own =
+            crate::operation_plan_build(&setup.state, linked, "Review".to_string(), None).unwrap();
+        assert!(own.dangling_after[0].missing_path.contains(TEXT));
+        for action in ["operation_plan_build", "risk_report_build_for_target"] {
+            let seen = app_action(&setup, action, check.clone()).unwrap();
+            assert!(!seen.to_string().contains(TEXT), "{action}: {seen}");
+            assert_eq!(seen["danglingAfter"].as_array().unwrap().len(), 1);
+        }
+
+        let person = crate::project_git_change_set(&setup.state, project).unwrap();
+        let person = serde_json::to_string(&person).unwrap();
+        assert!(person.contains(TEXT), "{person}");
+        let person = crate::project_context_summary(&folder.to_string_lossy());
+        assert!(person.readme_title.unwrap().contains(TEXT));
+        // The person's look saved those changes. The link going away later doesn't make them
+        // the app's: not when the file is gone, nor when another took its place.
+        for name in ["README.md", "AGENTS.md"] {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
+        std::fs::write(folder.join("README.md"), "an ordinary file\n").unwrap();
+        let mut saved = crate::project_review_ledger(&setup.state, project, None).unwrap();
+        assert!(serde_json::to_string(&saved).unwrap().contains(TEXT));
+
+        // Changes saved from a conversation the app didn't name are the person's to see.
+        let mut talked = saved[0].change_set.clone();
+        talked.files.retain(|file| file.path.contains("README"));
+        setup
+            .state
+            .db()
+            .unwrap()
+            .store_review_evidence(project, "C:/chats/theirs.jsonl", Some(1), &talked)
+            .unwrap();
+        let recap = crate::project_recap(&setup.state, project, Vec::new()).unwrap();
+        assert!(serde_json::to_string(&recap).unwrap().contains(TEXT));
+        let recap = app_action(
+            &setup,
+            "project_recap",
+            json!({ "projectId": project, "sessionPaths": [] }),
+        )
+        .unwrap();
+        assert!(!recap.to_string().contains(TEXT), "{recap}");
+        assert!(
+            recap["coverage"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("aren't given to an AI app"),
+            "{recap}"
+        );
+
+        // Nor by searching for it: a scan keeps a file's words until the next one.
+        let found = crate::search_documents(
+            &setup.state,
+            crate::DocumentSearchRequest {
+                query: TEXT.to_string(),
+                project_id: Some(project),
+                indexed_kind: None,
+                path_filter: None,
+                name_filter: None,
+                limit: None,
+                include_fixture_projects: false,
+                performance_mode: None,
+            },
+        )
+        .unwrap();
+        for name in ["README.md", "AGENTS.md"] {
+            assert!(
+                found.hits.iter().any(|hit| hit.path.ends_with(name)),
+                "{found:?}"
+            );
+        }
+        let found = app_action(
+            &setup,
+            "search_documents",
+            json!({ "query": TEXT, "projectId": project }),
+        )
+        .unwrap();
+        assert_eq!(found["hits"], json!([]), "{found}");
+
+        // Not through the action, which also lists this PC's conversations.
+        for entry in &mut saved {
+            crate::ai_client_surface::withhold_text_from_app(&mut entry.change_set, &folder);
+        }
+        let saved = serde_json::to_string(&saved).unwrap();
+        assert!(!saved.contains(TEXT), "{saved}");
+        assert!(saved.contains("a change of its own"), "{saved}");
+    }
+
+    /// The example projects come with the program: nothing of them is on the disk, so none of
+    /// their files has another name there. An app given one reads it like any project.
+    #[test]
+    fn an_app_given_an_example_project_reads_it() {
+        let setup = setup();
+        let example = crate::projects_list(&setup.state)
+            .unwrap()
+            .into_iter()
+            .find(|project| project.path == "fixture://markdown-project")
+            .unwrap()
+            .id;
+        let setup = seen_with(setup, &[example]);
+        let readme = item(&setup, example, "README.md");
+        let read = file(
+            &setup,
+            hangar_agent::AgentMethod::AgentReadBody,
+            json!({ "nodeId": readme }),
+        )
+        .unwrap();
+        assert_eq!(read["state"], "ready", "{read}");
+        let read = app_action(&setup, "file_preview", json!({ "nodeId": readme })).unwrap();
+        assert_eq!(read["state"], "ready", "{read}");
     }
 }

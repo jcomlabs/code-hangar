@@ -1233,6 +1233,7 @@ fn build_in_app_change_set(
             added_lines: added.len() as u64,
             removed_lines: removed.len() as u64,
             reality: Some(reality),
+            had_other_names: false,
         }],
         edit_count: 1,
         added_lines: added.len() as u64,

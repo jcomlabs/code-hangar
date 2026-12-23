@@ -2277,7 +2277,7 @@ impl Db {
             }
             if !mcp_full_control_enabled(&tx)? {
                 return Err(DbError::Message(
-                    "Bigger changes is off. Nothing was queued.".to_string(),
+                    "\"Let AI apps make changes\" is off. Nothing was queued.".to_string(),
                 ));
             }
 
@@ -3580,6 +3580,18 @@ impl Db {
         })
     }
 
+    /// Whether the last scan found the file under more than one name (hard links).
+    pub fn node_had_other_names(&self, node_id: i64) -> DbResult<bool> {
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(link_count, 0) > 1 FROM node WHERE id = ?1",
+                params![node_id],
+                |row| row.get(0),
+            )
+            .map_err(DbError::from)
+        })
+    }
+
     /// Resolve an AI-assist target only through the local inventory. The caller must
     /// still run the content secret scanner, but it must never accept a raw webview
     /// path: the node has to be a present file in a present registered project.
@@ -4527,6 +4539,21 @@ impl Db {
                 check_cancelled(Some(&cancel))?;
                 Ok(result)
             })
+        })
+    }
+
+    /// How many files link to an item, by the project the linking file is in.
+    pub fn links_to_item_by_project(&self, node_id: i64) -> DbResult<Vec<(i64, i64)>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT source.project_id, COUNT(*)
+                   FROM edge e
+                   JOIN nav_item source ON source.id = e.source_nav_id
+                  WHERE e.target_node_id = ?1
+                  GROUP BY source.project_id",
+            )?;
+            let rows = stmt.query_map(params![node_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            collect_rows(rows)
         })
     }
 
@@ -8167,6 +8194,19 @@ impl Db {
         self.with_read_conn(|conn| {
             ensure_relationship_inputs_stable(conn)?;
             hangar_accounting::project_recoverable_summary(conn, project_id).map_err(DbError::from)
+        })
+    }
+
+    /// The space summary of an item or a project alone: nothing of the files in other
+    /// projects that only it links to.
+    pub fn target_only_recoverable_summary(
+        &self,
+        target_node_id: i64,
+    ) -> DbResult<RecoverableSummary> {
+        self.with_read_conn(|conn| {
+            ensure_relationship_inputs_stable(conn)?;
+            hangar_accounting::target_only_recoverable_summary(conn, target_node_id)
+                .map_err(DbError::from)
         })
     }
 
@@ -15194,6 +15234,23 @@ pub fn ensure_temporary_look_complete(conn: &Connection, project_id: i64) -> DbR
     Ok(())
 }
 
+/// How the refusal of [`ensure_relationship_inputs_stable`] starts: it names a folder right after.
+const LINKS_NOT_WORKED_OUT: &str = "Code Hangar can't work out file links yet because ";
+
+/// The same refusal as an AI app is told it: the folder can be a project it wasn't given, so
+/// it isn't named, and neither is anything in it.
+const LINKS_NOT_WORKED_OUT_FOR_AI_APP: &str = "Code Hangar can't work out file links yet because one of its folders isn't fully read. Links are worked out across every project folder, since a file in one project can be linked from another. Nothing changed. Try again once any scan has finished. If it stays, scan your own projects again, or ask the person: Code Hangar shows them which folder it is.";
+
+/// A message kept for the person, as an AI app may be told it: the one refusal that names a
+/// folder of any project loses the name. Anything else is unchanged.
+pub fn message_for_ai_app(message: &str) -> &str {
+    if message.contains(LINKS_NOT_WORKED_OUT) {
+        LINKS_NOT_WORKED_OUT_FOR_AI_APP
+    } else {
+        message
+    }
+}
+
 pub fn ensure_relationship_inputs_stable(conn: &Connection) -> DbResult<()> {
     // Also fetch WHICH entry is blocking and why. Saying only "a subtree or
     // inventory entry is incomplete" left no way to act: a scan can finish at
@@ -15211,6 +15268,11 @@ pub fn ensure_relationship_inputs_stable(conn: &Connection) -> DbResult<()> {
         })
         .optional()?;
     if let Some((path, reason, recorded, stopped_at_item_limit)) = unstable {
+        if hangar_core::answering_ai_app() {
+            return Err(DbError::Message(
+                LINKS_NOT_WORKED_OUT_FOR_AI_APP.to_string(),
+            ));
+        }
         // An item limit is read the same way by a re-scan (the folder, or one folder in
         // it, has more items than one scan reads). Telling the person to re-scan would
         // loop: say what it is and the way to check the other projects.
@@ -17455,6 +17517,9 @@ fn unresolved_mentions_file(
     Ok(false)
 }
 
+/// Why a file isn't listed under Files with no known links when something links to it.
+pub const OTHER_FILES_LINK_HERE: &str = "Other files in your projects link to this file.";
+
 fn load_node_orphan_status(
     conn: &Connection,
     project_id: i64,
@@ -17610,7 +17675,7 @@ fn load_node_orphan_status(
             is_candidate: false,
             candidate_kind: None,
             confidence: None,
-            reason: Some("Other files in your projects link to this file.".to_string()),
+            reason: Some(OTHER_FILES_LINK_HERE.to_string()),
             incoming_references,
             protected_or_sensitive,
             physical_bytes,
@@ -20889,7 +20954,7 @@ fn require_live_automation_authority(
     }
     if require_bigger_changes && !mcp_full_control_enabled(conn)? {
         return Err(DbError::Message(
-            "Bigger changes is off. Nothing was queued.".to_string(),
+            "\"Let AI apps make changes\" is off. Nothing was queued.".to_string(),
         ));
     }
     Ok(())
@@ -32165,7 +32230,7 @@ mod tests {
         assert!(queue()
             .unwrap_err()
             .to_string()
-            .contains("Bigger changes is off"));
+            .contains("\"Let AI apps make changes\" is off"));
 
         db.set_mcp_full_control_enabled(true).unwrap();
         db.with_conn(|conn| {

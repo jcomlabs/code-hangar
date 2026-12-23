@@ -1958,6 +1958,12 @@ mod editing_tests {
             refusal,
             "This file is in your project project. Open it there to edit it. Nothing was changed."
         );
+        // An AI app may not have been given that project, so it isn't told which one.
+        let told = {
+            let _app = hangar_core::AiCausedQuestions::begin_for_app("Test");
+            save(&state, &file, b"project\n", "edited\n").unwrap_err()
+        };
+        assert!(told.contains("one of the person's projects"), "{told}");
         // A paused project still owns its files.
         let root_id = state.db().unwrap().roots_list().unwrap()[0].id;
         crate::roots_set_enabled(&state, root_id, false).unwrap();

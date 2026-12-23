@@ -1273,6 +1273,7 @@ fn read_small_manifest(path: &Path) -> Result<Option<Manifest>, String> {
     if !hangar_fs::local_metadata_entry_exists(path) {
         return Ok(None);
     }
+    super::may_answer_with_text_of(path)?;
     let mut file = hangar_fs::open_local_file_no_recall(path).map_err(|error| {
         format!("Project checks unavailable: a manifest could not be inspected ({error}).")
     })?;
@@ -1292,6 +1293,7 @@ fn read_small_manifest(path: &Path) -> Result<Option<Manifest>, String> {
     file.read_to_end(&mut bytes).map_err(|error| {
         format!("Project checks unavailable: a manifest could not be read ({error}).")
     })?;
+    super::may_answer_with_text_of(path)?;
     // Signed nanoseconds either side of the epoch; a file system without modified times
     // gives 0, and the size and the approval's own content binding still apply.
     let modified_nanos = metadata

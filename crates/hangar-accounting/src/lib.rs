@@ -50,6 +50,8 @@ pub struct AccountingCandidate {
 #[derive(Debug, Clone)]
 pub struct AccountingResult {
     pub summary: RecoverableSummary,
+    /// `summary` without the files elsewhere that only the target links to.
+    pub target_only_summary: RecoverableSummary,
     /// True only when every present project's Markdown and workflow evidence is
     /// membership-aware and ready. Empty relationship lists are not evidence of
     /// absence when this is false.
@@ -107,6 +109,15 @@ pub fn node_recoverable_summary(
     node_id: i64,
 ) -> rusqlite::Result<RecoverableSummary> {
     recoverable_for_target(conn, node_id).map(|result| result.summary)
+}
+
+/// The summary of an item or a project alone, without the files elsewhere that only it links
+/// to: neither their size nor how many of them are private, protected or shared.
+pub fn target_only_recoverable_summary(
+    conn: &Connection,
+    target_node_id: i64,
+) -> rusqlite::Result<RecoverableSummary> {
+    recoverable_for_target(conn, target_node_id).map(|result| result.target_only_summary)
 }
 
 pub fn recoverable_for_target(
@@ -274,6 +285,23 @@ fn recoverable_for_target_checked(
         recoverable_node_ids.insert(candidate.node_id);
     }
 
+    let target_only_summary = RecoverableSummary {
+        target_node_id: scope.node_id,
+        project_id: scope.project_id,
+        target_path: scope.path.clone(),
+        target_kind: scope.kind.clone(),
+        recoverable_bytes: RecoverableBytes {
+            owned,
+            orphaned_on_removal: 0,
+            total: owned,
+            partial: partial_footprint,
+        },
+        shared_count,
+        protected_count,
+        sensitive_count,
+        partial_footprint,
+    };
+
     let orphaned = if relationships_complete {
         orphaned_assets_on_removal(conn, &scope, &target_nav_ids, &target_node_ids, cancel)?
     } else {
@@ -344,6 +372,7 @@ fn recoverable_for_target_checked(
             sensitive_count,
             partial_footprint,
         },
+        target_only_summary,
         relationship_evidence_complete: relationships_complete,
         target_project_id: scope.project_id,
         target_node_ids,

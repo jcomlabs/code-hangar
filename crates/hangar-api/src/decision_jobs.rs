@@ -57,6 +57,7 @@ pub fn decision_start(state: &AppState, plan_job_id: String) -> Result<String, S
         return Err("Wait for the cleanup check to finish.".into());
     }
     let plan = preview.plan.ok_or("Missing review preview.")?;
+    let plan = crate::review_evidence::plan_for_this_answer(state, plan)?;
     let evidence = evidence_from_plan(&plan);
     evidence.validate()?;
     let store = state.decision_jobs.clone();

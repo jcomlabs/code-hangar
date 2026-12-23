@@ -276,7 +276,8 @@ fn read_project_git_change_set(
     reconcile_git_change_set(&mut change_set);
     let observed_ms = system_time_ms(SystemTime::now());
     if retain {
-        let ledger_copy = ledger_safe_change_set(&change_set, root);
+        let mut ledger_copy = ledger_safe_change_set(&change_set, root);
+        note_other_names(&mut ledger_copy, root);
         state
             .db()?
             .store_review_evidence(
@@ -647,6 +648,15 @@ pub(crate) fn project_review_receipt_export(
     path: String,
 ) -> Result<ExportResult, String> {
     let (scope_label, scope_note) = match scope.as_str() {
+        // An AI app's summary leaves the saved changes out (see `build_project_recap`).
+        "since" if hangar_core::answering_ai_app() => (
+            "Since you last marked as reviewed",
+            "The chosen AI conversations that are newer than your last review mark, plus current Git changes. An AI app made this summary, so changes saved from earlier reviews aren't in it.",
+        ),
+        "all" if hangar_core::answering_ai_app() => (
+            "All chosen AI conversations",
+            "All the chosen AI conversations, plus current Git changes. Git history still starts from your last review mark, if you have one. An AI app made this summary, so changes saved from earlier reviews aren't in it.",
+        ),
         "since" => (
             "Since you last marked as reviewed",
             "The chosen AI conversations that are newer than your last review mark, plus current Git changes and changes saved from earlier reviews that came after it.",
@@ -801,7 +811,13 @@ pub(crate) fn project_recap_for_ai(
         _ => return Err("Code Hangar can't explain that part of What changed.".to_string()),
     };
     let project_root = PathBuf::from(&project.path);
-    Ok((ledger_safe_change_set(&recap, &project_root), project_root))
+    let mut safe = ledger_safe_change_set(&recap, &project_root);
+    // The person's own AI reads what the person can; an AI app doesn't get the text of a file
+    // that may also be in a project it wasn't given.
+    if hangar_core::answering_ai_app() {
+        crate::ai_client_surface::withhold_text_from_app(&mut safe, &project_root);
+    }
+    Ok((safe, project_root))
 }
 
 /// Key one local conversation reference without granting authority by letter
@@ -913,7 +929,10 @@ fn build_project_recap(
         .db()?
         .project_review_checkpoint(project_id)
         .map_err(super::to_message)?;
+    // An AI app gets the current changes and the conversations it named, each checked as its own.
+    // The saved ones can be of a conversation it may not read.
     let ledger = match project_review_ledger(state, project_id, 100) {
+        _ if hangar_core::answering_ai_app() => Vec::new(),
         Ok(ledger) => ledger,
         Err(_) => {
             // A retained ledger must pass its hash-chain checks before contributing evidence.
@@ -1037,10 +1056,17 @@ fn build_project_recap(
     combined.added_lines = combined.files.iter().map(|file| file.added_lines).sum();
     combined.removed_lines = combined.files.iter().map(|file| file.removed_lines).sum();
     let coverage_reason = combined.coverage.note.clone();
+    let saved = if hangar_core::answering_ai_app() {
+        ". Changes saved from earlier reviews aren't given to an AI app, so there may be more; the person sees them in What changed.".to_string()
+    } else {
+        format!(
+            " and {retained_count} saved review{}. Changes saved from earlier reviews are marked as such.",
+            if retained_count == 1 { "" } else { "s" }
+        )
+    };
     combined.coverage.note = format!(
-        "Read {current_source_count} source{} (AI conversations and Git) and {retained_count} saved review{}. Changes saved from earlier reviews are marked as such. {coverage_reason}{}{}",
+        "Read {current_source_count} source{} (AI conversations and Git){saved} {coverage_reason}{}{}",
         if current_source_count == 1 { "" } else { "s" },
-        if retained_count == 1 { "" } else { "s" },
         if failed_sources > 0 {
             format!(" {failed_sources} source{} couldn't be read.", if failed_sources == 1 { "" } else { "s" })
         } else {
@@ -2421,6 +2447,22 @@ mod project_relative_path_tests {
     }
 }
 
+/// Notes in Git changes about to be saved which files have other names (hard links) now: their
+/// text was read from the disk. A file that is gone has only what the project's own Git history
+/// holds, and a conversation's changes are the conversation's own text, wherever the file is.
+fn note_other_names(git_changes: &mut SessionChangeSet, project_root: &Path) {
+    for file in &mut git_changes.files {
+        file.had_other_names =
+            authorized_change_path(project_root, &file.path).is_some_and(|path| {
+                fs::symlink_metadata(&path).is_ok()
+                    && !matches!(
+                        hangar_fs::inspect_path_identity(&path).link_count,
+                        Some(0 | 1)
+                    )
+            });
+    }
+}
+
 fn ledger_safe_change_set(change_set: &SessionChangeSet, project_root: &Path) -> SessionChangeSet {
     let mut safe = change_set.clone();
     let mut excluded_edits = 0u64;
@@ -3050,6 +3092,7 @@ mod tests {
             added_lines: 1,
             removed_lines: 1,
             reality: None,
+            had_other_names: false,
         }
     }
 
@@ -3288,6 +3331,20 @@ mod tests {
         assert_eq!(safe.files[0].path, "safe.txt");
         assert_eq!(safe.edit_count, 1);
         assert_eq!(safe.omitted_records, 3);
+
+        // Saved Git changes keep that the file had another name, which the disk forgets.
+        let mut git = safe.clone();
+        note_other_names(&mut git, root.path());
+        assert!(!git.files[0].had_other_names);
+        fs::hard_link(
+            root.path().join("safe.txt"),
+            root.path().join("other-name.txt"),
+        )
+        .unwrap();
+        note_other_names(&mut git, root.path());
+        assert!(git.files[0].had_other_names);
+        // A conversation's changes don't: the same ones would be saved, and counted, again.
+        assert_eq!(ledger_safe_change_set(&change_set, root.path()), safe);
     }
 
     #[test]

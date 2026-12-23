@@ -224,6 +224,7 @@ pub(crate) fn build_cursor_change_set(
                 removed_lines: change.edit.removed_lines,
                 edits: vec![change.edit],
                 reality: None,
+                had_other_names: false,
             });
         }
     }
@@ -796,6 +797,7 @@ fn finalize(requested_path: String, state: ParseState) -> SessionChangeSet {
                 removed_lines: change.edit.removed_lines,
                 edits: vec![change.edit],
                 reality: None,
+                had_other_names: false,
             });
         }
     }

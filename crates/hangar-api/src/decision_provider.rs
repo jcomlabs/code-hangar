@@ -1240,6 +1240,7 @@ fn plan_evidence_keeping(
     if rebuilt.target_fingerprint != plan.target_fingerprint || rebuilt.plan_stale {
         return Err("Files changed since the cleanup check, so nothing was sent. Press Check again, then ask again.".into());
     }
+    let rebuilt = crate::review_evidence::plan_for_this_answer(state, rebuilt)?;
     let mut evidence = evidence_from_plan(&rebuilt);
     let inventory = state
         .db()?

@@ -704,8 +704,8 @@ pub const AI_CLIENT_ACTIONS: &[AiAction] = &[
     read("operation_plan_build", "build_plan", "The cleanup check for one item: what it holds, what's shared or private and what removing it would free. Changes nothing. Args: nodeId, actionLabel."),
     read("risk_report_build_for_target", "build_plan", "The risk report for removing one item. Changes nothing. Args: nodeId, actionLabel."),
     read("mutation_preview_protected", "build_plan", "Which private or protected files a cleanup of one item would keep. Args: nodeId, actionLabel."),
-    read("node_recoverable_summary", "read_structure", "What of one item could be restored from Recovery. Args: nodeId."),
-    read("project_recoverable_summary", "read_structure", "What of a project could be restored from Recovery. Args: projectId."),
+    read("node_recoverable_summary", "read_structure", "The space removing one item could free (its own files only), and how many of its files are shared, private or protected. Changes nothing. Args: nodeId."),
+    read("project_recoverable_summary", "read_structure", "The space removing a project could free (its own files only), and how many of its files are shared, private or protected. Changes nothing. Args: projectId."),
     // Comments: the dedicated tools, with the person's "AI apps may write comments" switch.
     read("comment_add", "comments_write", "Add a comment of your own to an item (needs the person's comment-writing switch). Args: projectId, nodeId, body."),
     read("comment_edit", "comments_write", "Edit a comment you wrote (needs the person's comment-writing switch). Args: commentId, body."),
@@ -2620,8 +2620,10 @@ fn call_private(
             // A project nested inside the app's that it wasn't given keeps its files, the
             // private ones included, even under "read every private file of <project>".
             not_shared_with_withheld(db, agent, reveal.node_id)?;
-            // Nor does a file that has other names (hard links), one of which may be there.
-            refuse_other_names(Some(&crate::node_full_path(state, reveal.node_id)?))?;
+            // Nor does a file that has other names (hard links), one of which may be there:
+            // asked before the file is read, and again before its text is handed over.
+            let path = crate::node_full_path(state, reveal.node_id)?;
+            refuse_other_names(Some(&path))?;
             // Not a private file: the ordinary preview is the answer.
             let preview = crate::file_preview(
                 state,
@@ -2632,6 +2634,7 @@ fn call_private(
                 None,
             )?;
             if preview.state == hangar_core::PreviewState::Ready {
+                refuse_other_names(Some(&path))?;
                 return to_value(preview);
             }
             // Would the person's own reveal show it? Read in memory only and thrown away:
@@ -2662,7 +2665,7 @@ fn call_private(
                 .ai_private_grant_take(agent.id, reveal.node_id, &memberships, now_ms)
                 .map_err(to_message)?
             {
-                return to_value(reveal_for_ai(
+                let revealed = reveal_for_ai(
                     state,
                     reveal.node_id,
                     Some(project_id),
@@ -2671,7 +2674,9 @@ fn call_private(
                         allow_sensitive_reveal: true,
                         relax_non_strong_protected_preview: false,
                     }),
-                )?);
+                )?;
+                refuse_other_names(Some(&path))?;
+                return to_value(revealed);
             }
         }
         "allow_private_reads" => {
@@ -3508,6 +3513,7 @@ const LOOSE_TEXT_ACTIONS: &[&str] = &[
 ];
 
 const OTHER_NAMES_REFUSAL: &str = "This file has other names (hard links), which may be in a project this app wasn't given, so Code Hangar doesn't hand it over. Nothing was read.";
+const HAD_OTHER_NAMES: &str = "This file had other names (hard links) when these changes were saved, and one may be in a project this app wasn't given, so Code Hangar doesn't hand the changes over.";
 const UNKNOWN_NAMES_REFUSAL: &str = "Code Hangar couldn't check whether this file has other names (hard links), so it doesn't hand it over to an app. Nothing was read.";
 
 /// A file reachable under other names (hard links) isn't handed to an AI app.
@@ -3515,6 +3521,10 @@ pub(crate) fn refuse_other_names(path: Option<&str>) -> Result<(), String> {
     let Some(path) = path else {
         return Ok(());
     };
+    // An example file isn't on the disk: its text comes with the program.
+    if path.starts_with("fixture://") {
+        return Ok(());
+    }
     let path = std::path::Path::new(path);
     // A missing file has no contents to hand over; the read itself says it's missing.
     if matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
@@ -3641,11 +3651,72 @@ pub(crate) fn app_safe_change_set(
         }
         keep
     });
-    safe.edit_count = safe.files.iter().map(|file| file.edits.len() as u64).sum();
-    safe.added_lines = safe.files.iter().map(|file| file.added_lines).sum();
-    safe.removed_lines = safe.files.iter().map(|file| file.removed_lines).sum();
     safe.omitted_records = safe.omitted_records.saturating_add(left_out);
+    withhold_text_with_other_names(&mut safe, |path| {
+        if std::path::Path::new(path).is_absolute() {
+            return vec![std::path::PathBuf::from(path)];
+        }
+        linked_roots
+            .iter()
+            .map(|root| std::path::Path::new(root).join(path))
+            .collect()
+    });
     Ok(safe)
+}
+
+/// Said in place of the changes of a file whose text an app isn't handed.
+const CHANGES_WITHHELD_LABEL: &str = "Changes not shown to this app";
+
+/// A change list as an AI app may see it: a file with other names (hard links) is listed, but
+/// none of its text is, since one of its names may be in a project the app wasn't given. Asked
+/// after the files were read, so a name added meanwhile counts too. `on_disk` gives the files a
+/// recorded path can name. The changes of one that is gone are what the project's own Git history
+/// or conversation holds, unless they were saved while it had other names.
+fn withhold_text_with_other_names(
+    change_set: &mut hangar_core::SessionChangeSet,
+    on_disk: impl Fn(&str) -> Vec<std::path::PathBuf>,
+) {
+    let mut left_out = 0u64;
+    for file in &mut change_set.files {
+        let had_other_names = std::mem::take(&mut file.had_other_names);
+        let Some(refusal) = on_disk(&file.path)
+            .iter()
+            .find_map(|path| refuse_other_names(Some(&path.to_string_lossy())).err())
+            .or_else(|| had_other_names.then(|| HAD_OTHER_NAMES.to_string()))
+        else {
+            continue;
+        };
+        left_out += file.edits.len() as u64;
+        file.edits.clear();
+        file.added_lines = 0;
+        file.removed_lines = 0;
+        file.reality = Some(hangar_core::SessionFileReality {
+            status: "unverified".to_string(),
+            label: CHANGES_WITHHELD_LABEL.to_string(),
+            note: refusal,
+            observed_ms: None,
+        });
+    }
+    change_set.edit_count = change_set
+        .files
+        .iter()
+        .map(|file| file.edits.len() as u64)
+        .sum();
+    change_set.added_lines = change_set.files.iter().map(|file| file.added_lines).sum();
+    change_set.removed_lines = change_set.files.iter().map(|file| file.removed_lines).sum();
+    change_set.omitted_records = change_set.omitted_records.saturating_add(left_out);
+}
+
+/// [`withhold_text_with_other_names`], for changes of one project.
+pub(crate) fn withhold_text_from_app(
+    change_set: &mut hangar_core::SessionChangeSet,
+    project_root: &std::path::Path,
+) {
+    withhold_text_with_other_names(change_set, |path| {
+        crate::project_review::authorized_change_path(project_root, path)
+            .into_iter()
+            .collect()
+    });
 }
 
 /// Most found folders or conversations handed back at once.
@@ -4597,13 +4668,12 @@ fn run_action_now(
             // Snippets are file text: none from a project nested inside this one that the
             // app wasn't given.
             // Nor from a file with other names (hard links), one of which may be there.
+            // The snippet is what the scan kept, so what the file was then counts too.
             let gives_text = crate::automation_may_read_contents(agent);
+            let mut copied_text_may_go = crate::copied_text_gate(db);
             found.hits.retain(|hit| {
                 not_shared_with_withheld(db, agent, hit.node_id).is_ok()
-                    && (!gives_text
-                        || crate::node_full_path(state, hit.node_id)
-                            .and_then(|path| refuse_other_names(Some(&path)))
-                            .is_ok())
+                    && (!gives_text || copied_text_may_go(hit.node_id))
             });
             to_value(found)
         }
@@ -4665,13 +4735,17 @@ fn run_action_now(
             match action {
                 "operation_plan_build" => {
                     let mut plan = crate::operation_plan_build(state, args.node_id, label, None)?;
-                    crate::redact_plan_to_grant(&mut plan, agent);
+                    crate::redact_plan_to_grant(&mut plan, agent, &mut crate::copied_text_gate(db));
                     to_value(plan)
                 }
                 "risk_report_build_for_target" => {
                     let mut report =
                         crate::risk_report_build_for_target(state, args.node_id, label, None)?;
-                    crate::redact_risk_report_to_grant(&mut report, agent);
+                    crate::redact_risk_report_to_grant(
+                        &mut report,
+                        agent,
+                        &mut crate::copied_text_gate(db),
+                    );
                     to_value(report)
                 }
                 _ => {
@@ -4683,7 +4757,10 @@ fn run_action_now(
         "node_recoverable_summary" => {
             let args: NodeArgs = parse_automation_params(args)?;
             crate::resolve_agent_target_project(state, agent, db, args.node_id)?;
-            to_value(crate::node_recoverable_summary(state, args.node_id)?)
+            to_value(
+                db.target_only_recoverable_summary(args.node_id)
+                    .map_err(to_message)?,
+            )
         }
         // ---- Deleting Code Hangar's own data (only after the person's Windows Yes)
         "project_versions_delete" => {
@@ -5065,7 +5142,10 @@ fn run_action_now(
         "project_recoverable_summary" => {
             let args: ProjectArgs = parse_automation_params(args)?;
             ensure_automation_project(agent, args.project_id)?;
-            to_value(crate::project_recoverable_summary(state, args.project_id)?)
+            to_value(
+                db.target_only_recoverable_summary(args.project_id)
+                    .map_err(to_message)?,
+            )
         }
         // ---- Programs: project checks and command-line tools
         "project_checks_detect" => {
@@ -5533,6 +5613,7 @@ fn run_action_now(
             whole_project(state, agent, args.project_id)?;
             let project = crate::project_get(state, args.project_id)?
                 .ok_or_else(|| "That project is no longer in Code Hangar.".to_string())?;
+            let root = std::path::Path::new(&project.path);
             let git_ref = format!("git:{}", project.path);
             let readable = readable_sessions(state, agent, args.project_id)?;
             let entries: Vec<_> = crate::project_review_ledger(
@@ -5548,6 +5629,10 @@ fn run_action_now(
                     || readable
                         .iter()
                         .any(|session| session.path.eq_ignore_ascii_case(&entry.source_ref))
+            })
+            .map(|mut entry| {
+                withhold_text_from_app(&mut entry.change_set, root);
+                entry
             })
             .collect();
             to_value(entries)
@@ -5683,11 +5768,16 @@ fn run_action_now(
             let args: JobArgs = parse_automation_params(args)?;
             let mut status = own_plan_job(state, db, agent, &args.job_id)?;
             if let Some(plan) = &mut status.plan {
-                crate::redact_plan_to_grant(plan, agent);
+                crate::redact_plan_to_grant(plan, agent, &mut crate::copied_text_gate(db));
             }
             if let Some(report) = &mut status.report {
-                crate::redact_risk_report_to_grant(report, agent);
+                crate::redact_risk_report_to_grant(report, agent, &mut crate::copied_text_gate(db));
             }
+            // The person may have started this check: what it says is then written for them.
+            status.message = hangar_db::message_for_ai_app(&status.message).to_string();
+            status.error = status
+                .error
+                .map(|error| hangar_db::message_for_ai_app(&error).to_string());
             to_value(status)
         }
         "operation_plan_cancel" => {
@@ -5703,7 +5793,11 @@ fn run_action_now(
             let label = crate::validate_automation_action_label(&args.action_label)?;
             // Built here from the item, never from a report the app sends.
             let mut report = crate::risk_report_build_for_target(state, args.node_id, label, None)?;
-            crate::redact_risk_report_to_grant(&mut report, agent);
+            crate::redact_risk_report_to_grant(
+                &mut report,
+                agent,
+                &mut crate::copied_text_gate(db),
+            );
             to_value(crate::risk_report_export(report, args.path)?)
         }
         // ---- The app's own AI on what changed (in the window)

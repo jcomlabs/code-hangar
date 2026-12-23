@@ -1841,6 +1841,11 @@ mod editing {
         let db = state.db().map_err(|_| SAVE_LIST_NOT_READY.to_string())?;
         // Paused folders and folders not scanned yet are registered too.
         match registered_root_for(&db, target)? {
+            // It may be one the AI app wasn't given, so the app isn't told which.
+            Some(_) if hangar_core::answering_ai_app() => Err(
+                "This file is in one of the person's projects. It's edited only there. Nothing was changed."
+                    .to_string(),
+            ),
             Some(root) => Err(format!(
                 "This file is in your project {}. Open it there to edit it. Nothing was changed.",
                 name_of(&display_text(&root))

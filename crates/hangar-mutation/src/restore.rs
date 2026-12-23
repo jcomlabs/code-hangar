@@ -474,7 +474,8 @@ fn restore_entry_inner(
                 ],
             )?;
             let message = format!(
-                "The file is back at {destination_path}, but Code Hangar couldn't check it there: {error}"
+                "{}{destination_path}, but Code Hangar couldn't check it there: {error}",
+                crate::recover::BACK_BUT_NOT_CHECKED
             );
             conn.execute(
                 "UPDATE operation SET status = 'verifying', error = ?2 WHERE id = ?1",
@@ -981,17 +982,18 @@ mod tests {
         assert!(error.contains("The file is back at"), "{error}");
         assert_eq!(fs::read(&original).unwrap(), b"render payload");
 
-        let operation = || -> String {
+        let operation = || -> (String, Option<String>) {
             conn.query_row(
-                "SELECT status FROM operation WHERE kind = 'restore' ORDER BY id DESC LIMIT 1",
+                "SELECT status, error FROM operation WHERE kind = 'restore' ORDER BY id DESC LIMIT 1",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap()
         };
-        assert_eq!(operation(), "verifying");
+        assert_eq!(operation().0, "verifying");
         crate::recover::recover_interrupted(&conn).unwrap();
-        assert_eq!(operation(), "done");
+        // It has been checked now, so nothing says any more that it couldn't be.
+        assert_eq!(operation(), ("done".to_string(), None));
         assert_eq!(fs::read(&original).unwrap(), b"render payload");
         let entry: String = conn
             .query_row(

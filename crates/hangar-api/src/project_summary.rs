@@ -36,9 +36,11 @@ fn read_capped(path: &Path) -> Option<String> {
     {
         return None;
     }
+    crate::may_answer_with_text_of(path).ok()?;
     let file = hangar_fs::open_local_file_no_recall(path).ok()?;
     let mut buffer = Vec::new();
     file.take(FILE_READ_CAP).read_to_end(&mut buffer).ok()?;
+    crate::may_answer_with_text_of(path).ok()?;
     let text = String::from_utf8_lossy(&buffer).into_owned();
     // Strip a leading UTF-8 BOM (common on Windows) so it doesn't break heading detection
     // or leak into the excerpt.

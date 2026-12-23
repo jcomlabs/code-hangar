@@ -1746,12 +1746,21 @@ fn held_folder_project_overlap_with(
     Ok(None)
 }
 
+/// What such a refusal calls the project for an AI app, which may not have been given it.
+#[cfg(feature = "mutation")]
+const A_PROJECT_NOT_NAMED: &str = "one of the projects in Code Hangar";
+
 /// Refusal for a new backup folder inside or around a project (see
 /// [`held_folder_project_overlap`]).
 #[cfg(feature = "mutation")]
 pub(crate) fn backup_folder_in_project_message(project: &str) -> String {
+    let project = if hangar_core::answering_ai_app() {
+        A_PROJECT_NOT_NAMED.to_string()
+    } else {
+        format!("{project}, one of your projects in Code Hangar")
+    };
     format!(
-        "This folder is inside or around {project}, one of your projects in Code Hangar, so a later cleanup of that project could delete the backup with it. Nothing was backed up. Pick a folder outside your projects."
+        "This folder is inside or around {project}, so a later cleanup of that project could delete the backup with it. Nothing was backed up. Pick a folder outside your projects."
     )
 }
 
@@ -1759,6 +1768,11 @@ pub(crate) fn backup_folder_in_project_message(project: &str) -> String {
 /// folder being moved (see [`held_folder_project_overlap`]).
 #[cfg(feature = "mutation")]
 fn recovery_folder_in_project_message(holding_root: &str, project: &str) -> String {
+    let project = if hangar_core::answering_ai_app() {
+        A_PROJECT_NOT_NAMED
+    } else {
+        project
+    };
     format!(
         "The recovery folder {holding_root} is inside or around {project}, so a later cleanup there could delete the files kept in it. Nothing was moved. Choose a recovery folder on the same drive that is outside your projects and not around the files being moved."
     )
@@ -7368,8 +7382,18 @@ const OTHER_PROJECTS_WITHHELD: &str = "in projects this app wasn't given";
 /// A cleanup check as a connected app may see it. The check looks at every project, so it can
 /// name a file that links here from another one: only the app's own projects are named.
 #[cfg(feature = "agent_automation")]
-pub(crate) fn redact_plan_to_grant(plan: &mut OperationPlan, agent: &AutomationAgentSummary) {
-    redact_check_links_to_grant(&mut plan.shared_assets, &mut plan.dangling_after, agent);
+pub(crate) fn redact_plan_to_grant(
+    plan: &mut OperationPlan,
+    agent: &AutomationAgentSummary,
+    copied_text_may_go: &mut dyn FnMut(i64) -> bool,
+) {
+    redact_check_links_to_grant(
+        &mut plan.shared_assets,
+        &mut plan.dangling_after,
+        &mut plan.confidence_summary,
+        agent,
+        copied_text_may_go,
+    );
     plan.orphaned_files
         .retain(|file| agent.project_ids.contains(&file.project_id));
     let whole = withhold_size_elsewhere(&mut plan.recoverable_bytes);
@@ -7392,10 +7416,73 @@ fn withhold_size_elsewhere(bytes: &mut hangar_core::RecoverableBytes) -> u64 {
     whole
 }
 
+/// Whether what this thread says may hold a file's text. An AI app is refused a file with other
+/// names (hard links), one of which may be in a project it wasn't given; the person isn't. Asked
+/// before the read and after it, since a name can be added meanwhile.
+pub(crate) fn may_answer_with_text_of(path: &Path) -> Result<(), String> {
+    #[cfg(feature = "agent_automation")]
+    if hangar_core::answering_ai_app() {
+        return ai_client_surface::refuse_other_names(Some(&path.to_string_lossy()));
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// Answers, for an item, whether text a scan copied from its file (a link's label, or a link as
+/// the file wrote it) may go to an AI app: not when the file has other names (hard links), or had
+/// them as it was scanned, one of which may be in a project the app wasn't given. Of a file that
+/// is gone nobody can tell.
+#[cfg(feature = "agent_automation")]
+pub(crate) fn copied_text_gate(db: &Db) -> impl FnMut(i64) -> bool + '_ {
+    let mut answered = std::collections::HashMap::new();
+    move |node_id| {
+        *answered.entry(node_id).or_insert_with(|| {
+            let Ok(Some(path)) = db.node_path(node_id) else {
+                return false;
+            };
+            path.starts_with("fixture://")
+                || (std::fs::symlink_metadata(&path).is_ok()
+                    && ai_client_surface::refuse_other_names(Some(&path)).is_ok()
+                    && matches!(db.node_had_other_names(node_id), Ok(false)))
+        })
+    }
+}
+
+/// Leaves only the links from files of the app's own projects in the count of what links to an
+/// item. That something elsewhere links to it is said, never how much.
+#[cfg(feature = "agent_automation")]
+fn count_links_in_grant(
+    status: &mut hangar_core::OrphanStatus,
+    by_project: &[(i64, i64)],
+    agent: &AutomationAgentSummary,
+) {
+    let own: i64 = by_project
+        .iter()
+        .filter(|(project_id, _)| agent.project_ids.contains(project_id))
+        .map(|(_, links)| links)
+        .sum();
+    if own == 0 && status.reason.as_deref() == Some(hangar_db::OTHER_FILES_LINK_HERE) {
+        status.reason = Some(format!(
+            "Something links to this file {OTHER_PROJECTS_WITHHELD}."
+        ));
+    }
+    status.incoming_references = own;
+}
+
 /// [`redact_plan_to_grant`], for the risk report of the same check.
 #[cfg(feature = "agent_automation")]
-pub(crate) fn redact_risk_report_to_grant(report: &mut RiskReport, agent: &AutomationAgentSummary) {
-    redact_check_links_to_grant(&mut report.shared_assets, &mut report.dangling_after, agent);
+pub(crate) fn redact_risk_report_to_grant(
+    report: &mut RiskReport,
+    agent: &AutomationAgentSummary,
+    copied_text_may_go: &mut dyn FnMut(i64) -> bool,
+) {
+    redact_check_links_to_grant(
+        &mut report.shared_assets,
+        &mut report.dangling_after,
+        &mut report.confidence_summary,
+        agent,
+        copied_text_may_go,
+    );
     let whole = withhold_size_elsewhere(&mut report.recoverable_bytes);
     for tier in &mut report.risk_counts {
         if tier.physical_bytes == Some(whole) {
@@ -7408,7 +7495,9 @@ pub(crate) fn redact_risk_report_to_grant(report: &mut RiskReport, agent: &Autom
 fn redact_check_links_to_grant(
     shared_assets: &mut [hangar_core::SharedAsset],
     dangling_after: &mut Vec<hangar_core::DanglingAfter>,
+    confidence: &mut hangar_core::ConfidenceSummary,
     agent: &AutomationAgentSummary,
+    copied_text_may_go: &mut dyn FnMut(i64) -> bool,
 ) {
     let mine = |project_id: i64| agent.project_ids.contains(&project_id);
     for asset in shared_assets {
@@ -7430,6 +7519,16 @@ fn redact_check_links_to_grant(
         if link.project_id.is_some_and(mine) {
             return true;
         }
+        if withheld.is_some() {
+            // One row stands for all of them, so only one is counted.
+            let count = match link.confidence.as_str() {
+                "High" => &mut confidence.high,
+                "Medium" => &mut confidence.medium,
+                "Low" => &mut confidence.low,
+                _ => &mut confidence.unknown,
+            };
+            *count = count.saturating_sub(1);
+        }
         withheld.get_or_insert_with(|| hangar_core::DanglingAfter {
             referrer_node_id: 0,
             path: OTHER_PROJECTS_WITHHELD.to_string(),
@@ -7442,11 +7541,14 @@ fn redact_check_links_to_grant(
         });
         false
     });
-    if !automation_may_read_contents(agent) {
-        for link in dangling_after.iter_mut() {
-            // A problem inside the checked files names its target as the file wrote it.
-            if link.dependency_kind != "markdown_link" && link.dependency_kind != "workflow" {
+    let reads_contents = automation_may_read_contents(agent);
+    for link in dangling_after.iter_mut() {
+        // A problem inside the checked files names its target as the file wrote it.
+        if link.dependency_kind != "markdown_link" && link.dependency_kind != "workflow" {
+            if !reads_contents {
                 link.missing_path = ISSUE_TARGET_WITHHELD.to_string();
+            } else if !copied_text_may_go(link.referrer_node_id) {
+                link.missing_path = ISSUE_TARGET_OTHER_NAMES.to_string();
             }
         }
     }
@@ -9602,8 +9704,9 @@ fn run_automation_method(
             };
             // The digests above, and the plan kept for the request, are of the whole check. The
             // app gets it without what belongs to projects it wasn't given.
-            redact_plan_to_grant(&mut plan, agent);
-            redact_risk_report_to_grant(&mut risk_report, agent);
+            let mut may_go = copied_text_gate(db);
+            redact_plan_to_grant(&mut plan, agent, &mut may_go);
+            redact_risk_report_to_grant(&mut risk_report, agent, &mut may_go);
             Ok(serde_json::json!({
                 "schema": "codehangar/cleanup-inspection/1",
                 "operationClass": operation_class,
@@ -9822,7 +9925,7 @@ fn run_automation_method(
                 action_label,
                 Some("balanced".to_string()),
             )?;
-            redact_plan_to_grant(&mut plan, agent);
+            redact_plan_to_grant(&mut plan, agent, &mut copied_text_gate(db));
             serde_json::to_value(plan).map_err(|error| error.to_string())
         }
         hangar_agent::AgentMethod::DeepHistorySearch => {
@@ -10054,6 +10157,28 @@ fn run_automation_method(
                 for node in &mut map.nodes {
                     keep_graph_details_from_names(node);
                 }
+            } else {
+                // Nor is it for any app when the linking file may be another project's too.
+                let mut may_go = copied_text_gate(db);
+                for edge in &mut map.edges {
+                    if edge.evidence.is_some() && !may_go(edge.source_node_id) {
+                        edge.evidence = None;
+                    }
+                }
+                for issue in &mut map.issues {
+                    if !may_go(issue.node_id) {
+                        issue.evidence = None;
+                        issue.target = ISSUE_TARGET_OTHER_NAMES.to_string();
+                    }
+                }
+                for node in &mut map.nodes {
+                    let read_from_file = node.details.len();
+                    let mut named = node.clone();
+                    keep_graph_details_from_names(&mut named);
+                    if named.details.len() < read_from_file && !may_go(node.node_id) {
+                        *node = named;
+                    }
+                }
             }
             serde_json::to_value(map).map_err(|error| error.to_string())
         }
@@ -10098,7 +10223,13 @@ fn run_automation_method(
             ensure_automation_scope(agent, "read_graph")?;
             let params: AutomationProjectNodeParams = parse_automation_params(params)?;
             ensure_automation_project(agent, params.project_id)?;
-            let status = node_orphan_status(state, params.project_id, params.node_id)?;
+            let mut status = node_orphan_status(state, params.project_id, params.node_id)?;
+            count_links_in_grant(
+                &mut status,
+                &db.links_to_item_by_project(params.node_id)
+                    .map_err(to_message)?,
+                agent,
+            );
             serde_json::to_value(status).map_err(|error| error.to_string())
         }
         hangar_agent::AgentMethod::ListDuplicateCandidates => {
@@ -13883,8 +14014,13 @@ fn project_ai_context_text(
             continue;
         }
         let absolute = root.join(&file.path);
+        if may_answer_with_text_of(&absolute).is_err() {
+            continue;
+        }
         if let Some(excerpt) = ai_assist::gated_context_excerpt(&absolute.to_string_lossy()) {
-            parts.push(format!("Excerpt from {}:\n{excerpt}", file.path));
+            if may_answer_with_text_of(&absolute).is_ok() {
+                parts.push(format!("Excerpt from {}:\n{excerpt}", file.path));
+            }
         }
     }
 
@@ -17751,6 +17887,23 @@ pub(crate) fn node_relationships_for_agent(
             // An issue target is the link or field text as written in the file.
             issue.target = ISSUE_TARGET_WITHHELD.to_string();
         }
+        return Ok(relationships);
+    }
+    let db = state.db()?;
+    let mut may_go = copied_text_gate(&db);
+    if !may_go(node_id) {
+        for edge in &mut relationships.outgoing {
+            edge.evidence = None;
+        }
+        for issue in &mut relationships.issues {
+            issue.evidence = None;
+            issue.target = ISSUE_TARGET_OTHER_NAMES.to_string();
+        }
+    }
+    for edge in &mut relationships.incoming {
+        if !may_go(edge.node_id) {
+            edge.evidence = None;
+        }
     }
     Ok(relationships)
 }
@@ -17793,6 +17946,11 @@ pub(crate) fn keep_graph_details_from_names(node: &mut hangar_core::GraphNode) {
 /// text copied from the file (a link as written, a workflow field), so only its kind stays.
 #[cfg(feature = "agent_automation")]
 const ISSUE_TARGET_WITHHELD: &str = "withheld: needs read_body";
+
+/// The same, for a file whose text no app is handed (see [`copied_text_gate`]).
+#[cfg(feature = "agent_automation")]
+const ISSUE_TARGET_OTHER_NAMES: &str =
+    "withheld: the file has other names (hard links), or is gone";
 
 /// Whether a connected app holds the `read_body` scope, so text derived from file
 /// contents (README excerpts, search snippets, link evidence) may be returned to it.
@@ -18636,8 +18794,11 @@ pub fn operation_plan_start(
     let inventory_mutation_gate = SharedArc::clone(&state.inventory_mutation_gate);
     let thread_job_id = job_id.clone();
     let thread_cancel = std::sync::Arc::clone(&cancel);
+    let for_ai_app = hangar_core::answering_ai_app();
 
     let handle = thread::spawn(move || {
+        // A check an AI app started answers that app: what it says names no other project.
+        let _ai_app = for_ai_app.then(hangar_core::AiCausedQuestions::begin);
         let cancel = thread_cancel;
         // Behind a running scan the check waits, says so, and Stop works at once
         // while it waits; it never queues on the gate.
@@ -23219,11 +23380,18 @@ mod tests {
             last_seen_at: None,
         };
 
-        let (mut assets, mut links) = (shared.clone(), dangling.clone());
+        // One for the shared file and four for the links.
+        let all = hangar_core::ConfidenceSummary {
+            high: 5,
+            ..Default::default()
+        };
+        let (mut assets, mut links, mut sure) = (shared.clone(), dangling.clone(), all.clone());
         redact_check_links_to_grant(
             &mut assets,
             &mut links,
+            &mut sure,
             &agent(&["build_plan", "read_body"]),
+            &mut |_| true,
         );
         let seen = serde_json::to_string(&(&assets, &links)).unwrap();
         for secret in ["Secret", "contract.md", "flow.json", "902", "903"] {
@@ -23236,15 +23404,33 @@ mod tests {
             OTHER_PROJECTS_WITHHELD
         );
         assert_eq!(links.len(), 3);
+        // Nor does the count of rows tell how many were left out.
+        assert_eq!(sure.high, 4);
         assert_eq!(links[2].path, OTHER_PROJECTS_WITHHELD);
         assert!(links[2].cross_project);
         assert_eq!(links[1].missing_path, "docs/a.md");
 
         // Without "Read file contents", what a file wrote as its broken link stays back.
-        let (mut assets, mut links) = (shared, dangling);
-        redact_check_links_to_grant(&mut assets, &mut links, &agent(&["build_plan"]));
-        assert_eq!(links[0].missing_path, "docs/a.md");
-        assert_eq!(links[1].missing_path, ISSUE_TARGET_WITHHELD);
+        for (scopes, may_go, shown) in [
+            (&["build_plan"][..], true, ISSUE_TARGET_WITHHELD),
+            // Nor does it go to any app when the file may be another project's too.
+            (
+                &["build_plan", "read_body"][..],
+                false,
+                ISSUE_TARGET_OTHER_NAMES,
+            ),
+        ] {
+            let (mut assets, mut links, mut sure) = (shared.clone(), dangling.clone(), all.clone());
+            redact_check_links_to_grant(
+                &mut assets,
+                &mut links,
+                &mut sure,
+                &agent(scopes),
+                &mut |_| may_go,
+            );
+            assert_eq!(links[0].missing_path, "docs/a.md");
+            assert_eq!(links[1].missing_path, shown);
+        }
 
         // Files elsewhere that only this uses: the app's own projects' alone.
         let orphan = |project_id| OrphanedFile {
