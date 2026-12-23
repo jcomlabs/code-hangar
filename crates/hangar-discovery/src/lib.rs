@@ -3944,6 +3944,16 @@ fn open_discovery_sqlite(path: &Path) -> rusqlite::Result<DiscoveryConnection> {
     })
 }
 
+/// The rows whose text can name a folder: a path on any drive (as written, or as JSON writes it),
+/// a file address or a WSL path. A web address has a second slash after "https:/" and isn't one;
+/// left in, they would use up the rows one scan reads.
+fn names_a_path_sql(column: &str) -> String {
+    let column = quote_ident(column);
+    format!(
+        "({column} LIKE '%:\\%' OR {column} GLOB '*:/[^/]*' OR {column} LIKE '%file:%' OR {column} LIKE '%/mnt/%')"
+    )
+}
+
 fn scan_sqlite_metadata_file(
     source_file: &Path,
     source: &DiscoverySource,
@@ -3994,7 +4004,8 @@ fn scan_sqlite_metadata_file(
         let columns = sqlite_text_columns(&conn, &table);
         for column in columns {
             let sql = format!(
-                "SELECT {column} FROM {table} WHERE {column} LIKE '%C:%' OR {column} LIKE '%file:%' OR {column} LIKE '%/mnt/%' LIMIT {limit}",
+                "SELECT {column} FROM {table} WHERE {names_a_path} LIMIT {limit}",
+                names_a_path = names_a_path_sql(&column),
                 column = quote_ident(&column),
                 table = quote_ident(&table),
                 limit = SQLITE_TEXT_ROWS_PER_COLUMN
@@ -13467,6 +13478,43 @@ mod tests {
             .signals
             .iter()
             .any(|signal| signal.kind == "gemini_context"));
+    }
+
+    #[test]
+    fn a_database_row_naming_a_folder_on_any_drive_is_read() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute("CREATE TABLE messages(\"the body\" TEXT)", [])
+            .unwrap();
+        let named = [
+            r"cwd C:\work\app",
+            r"cwd D:\work\app",
+            r#"{"cwd":"e:\\work\\app"}"#,
+            r#"{"cwd":"F:\/work\/app"}"#,
+            "cwd G:/work/app",
+            "file:///h%3A/work/app",
+            "/mnt/d/work/app",
+        ];
+        let others = [
+            "see https://example.test/work/app",
+            "Basic: a sentence with a colon",
+            "12:30",
+        ];
+        for text in named.iter().chain(&others) {
+            conn.execute("INSERT INTO messages VALUES (?1)", [text])
+                .unwrap();
+        }
+        let sql = format!(
+            "SELECT \"the body\" FROM messages WHERE {} ORDER BY rowid",
+            names_a_path_sql("the body")
+        );
+        let found = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(found, named);
     }
 
     #[test]
