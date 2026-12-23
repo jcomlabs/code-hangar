@@ -1,0 +1,424 @@
+/* Viewer: a file or folder opened from outside your projects. It takes the
+   workspace's grid row while the workspace is hidden (display: none) and left
+   exactly as it was. State rules are prefixed with .app-shell so the OLED block
+   far below in styles.css can't outrank them. */
+
+.viewer-surface {
+  grid-row: 3;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  background: var(--bg);
+}
+
+.viewer-surface-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 16px;
+  margin: 10px 16px 0;
+  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+
+.viewer-surface-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+/* Only the status line: the title row holds a "?" whose own spans keep their look. */
+.viewer-surface-heading > span {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.viewer-surface-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.viewer-surface-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.viewer-surface-body {
+  display: grid;
+  grid-template-columns: minmax(200px, 280px) minmax(0, 1fr);
+  gap: 12px;
+  min-height: 0;
+  padding: 12px 16px 12px;
+}
+
+.viewer-surface-side,
+.viewer-surface-main {
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.viewer-surface-main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px 14px;
+}
+
+.viewer-surface-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.viewer-surface-path {
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.viewer-surface-document {
+  min-height: 160px;
+}
+
+.viewer-surface-empty,
+.viewer-surface-loading {
+  padding: 24px 8px;
+}
+
+.viewer-surface-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.viewer-surface-alert {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--warning, #b86a00) 55%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning, #b86a00) 10%, var(--surface));
+}
+
+.viewer-surface-alert p {
+  margin: 4px 0 8px;
+}
+
+.viewer-surface-alert button + button {
+  margin-left: 8px;
+}
+
+.viewer-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 6px;
+}
+
+.viewer-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+
+.viewer-tab > button:first-child {
+  border: 0;
+  background: transparent;
+  padding: 3px 8px;
+}
+
+.app-shell .viewer-tab.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.viewer-place-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px 8px 0;
+}
+
+.app-shell .viewer-place-switch button.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.viewer-folder-list {
+  padding: 8px 4px 12px;
+}
+
+.viewer-folder-header {
+  padding: 2px 8px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viewer-folder-level {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.viewer-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 26px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  color: var(--text);
+}
+
+.viewer-folder-row:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.app-shell .viewer-folder-row.active {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.app-shell .viewer-folder-row.locked,
+.app-shell .viewer-folder-row:disabled {
+  color: var(--muted);
+  cursor: default;
+  opacity: 1;
+}
+
+.viewer-folder-spacer {
+  display: inline-block;
+  width: 13px;
+}
+
+.viewer-folder-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viewer-folder-reason,
+.viewer-folder-size {
+  margin-left: auto;
+  padding-left: 8px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.viewer-folder-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
+  font-size: 12px;
+}
+
+.viewer-versions {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.viewer-versions header strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.viewer-versions-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.viewer-versions-list li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.viewer-versions-label {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 200px;
+}
+
+.viewer-versions-label small {
+  color: var(--muted);
+}
+
+.viewer-versions-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.viewer-versions-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.viewer-versions-note {
+  margin: 6px 0;
+  font-size: 12px;
+}
+
+.viewer-old-copy-note {
+  flex-wrap: wrap;
+}
+
+.viewer-old-copy-note > span {
+  flex: 1 1 240px;
+}
+
+.viewer-versions-card .viewer-old-copy-setting {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.viewer-versions-card .viewer-old-copy-setting .help-copy {
+  margin: 0;
+}
+
+.viewer-versions-card .viewer-versions-interrupted {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.viewer-versions-card .viewer-versions-interrupted li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.project-versions-card .project-versions-list {
+  list-style: none;
+  margin: 6px 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  max-height: 200px;
+  overflow: auto;
+}
+
+.project-versions-card .project-versions-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  font-size: 12px;
+}
+
+.project-versions-card .project-versions-list span {
+  color: var(--muted);
+}
+
+.project-versions-card .project-versions-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 6px 0 8px;
+}
+
+.project-versions-card .project-versions-controls label {
+  display: grid;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.viewer-versions-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.viewer-add-dialog {
+  max-width: 560px;
+}
+
+.viewer-add-body {
+  padding: 4px 16px;
+}
+
+.viewer-add-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 16px 14px;
+}
+
+.viewer-add-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (max-width: 760px) {
+  .viewer-surface-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .viewer-surface-side {
+    max-height: 38vh;
+  }
+}
+
+/* Edit text: when the draft (soft save) was last saved, and Save draft. */
+.viewer-draft-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.viewer-draft-status button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* A draft left by a close or a crash, waiting to be continued. */
+.app-shell .viewer-draft-waiting {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+
+.viewer-versions-note svg {
+  vertical-align: -2px;
+}

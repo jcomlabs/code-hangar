@@ -1,0 +1,19 @@
+[package]
+name = "hangar-nav"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+default = ["core"]
+core = []
+mutation = []
+agent_automation = []
+
+[dependencies]
+hangar-core = { path = "../hangar-core" }
+
+[dev-dependencies]
+# Test-only, to read fixtures/search/fold-corpus.json — the cases this crate's
+# folding and the frontend's must agree on. Never linked into a shipped build.
+serde_json.workspace = true

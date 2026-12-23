@@ -1,0 +1,18 @@
+[package]
+name = "hangar-test-fixtures"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+default = ["core"]
+core = []
+mutation = []
+agent_automation = []
+credential-vault = ["dep:ctor", "dep:hangar-credentials"]
+
+[dependencies]
+ctor = { version = "0.8", optional = true, default-features = false }
+hangar-credentials = { path = "../hangar-credentials", optional = true, features = ["test-process"] }
+tempfile.workspace = true
+hangar-fs = { path = "../hangar-fs" }
