@@ -899,7 +899,7 @@ function Assert-D4BuildCustodyEvidence {
   }
   [void](Assert-D4ExactFileCustodyEvidence -Evidence $Evidence.exactToolchain `
       -ExpectedSchema 'codehangar/release-toolchain-custody/1' `
-      -ExpectedMembers @('cargo', 'git', 'node', 'npm_cli', 'perl', 'pwsh', 'rustc') -Label "$Label exact toolchain")
+      -ExpectedMembers @('cargo', 'git', 'nasm', 'node', 'npm_cli', 'perl', 'pwsh', 'rustc') -Label "$Label exact toolchain")
   if ([string]$Evidence.exactToolchain.contractSha256 -cne [string]$Evidence.exactToolchainContractSha256) {
     throw "$Label exact toolchain contract references disagree."
   }

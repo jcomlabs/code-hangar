@@ -3,6 +3,7 @@ import type { RefObject } from "react";
 import { AlertTriangle, BookOpen, ChevronDown, ChevronUp, Sparkles } from "lucide-react";
 
 import { requestAiSetup } from "../aiTasks";
+import { ANSWER_ABOUT_EARLIER_CHANGES, recapPickShown, type RecapAiMode, type RecapPick } from "../recapAiPick";
 import { useRunningTask } from "../runningTasks";
 import { connectorApi } from "../connectorApi";
 import type { AiExplainPreview, AiProviderMode, RecapAiSourceMode, SessionChangeSet } from "../types";
@@ -11,8 +12,6 @@ import { AiUsageMeter } from "./AiUsageMeter";
 import { AI_SOURCE_OPTION, AI_SOURCE_SHORT, CODEX_OPTION } from "./aiOptionCopy";
 import { RecapChangeSet } from "./RecapView";
 import "./recap-ai.css";
-
-type RecapAiMode = "story" | "learn" | "check";
 
 export function parseRecapAiSections(text: string) {
   const sections: Array<{ key: string; title: string; lines: string[] }> = [];
@@ -65,6 +64,7 @@ export const RecapAiLayer = memo(function RecapAiLayer({
   sessionPaths,
   sourceMode,
   changeSet,
+  checkingAgain = false,
   aiPanelOpen,
   onAiPanelOpenChange
 }: {
@@ -72,6 +72,7 @@ export const RecapAiLayer = memo(function RecapAiLayer({
   sessionPaths: string[];
   sourceMode: RecapAiSourceMode;
   changeSet: SessionChangeSet;
+  checkingAgain?: boolean;
   aiPanelOpen?: boolean;
   onAiPanelOpenChange?: (open: boolean) => void;
 }) {
@@ -86,10 +87,14 @@ export const RecapAiLayer = memo(function RecapAiLayer({
   };
   const [providerLoaded, setProviderLoaded] = useState(false);
   const [mode, setMode] = useState<RecapAiMode>("story");
-  const [selection, setSelection] = useState<{ filePath: string; editIndex: number } | null>(null);
+  // A pick is a file and a number: it means something only in the changes it was made in.
+  const [picked, setPicked] = useState<RecapPick | null>(null);
+  const { selection, mode: shownMode } = recapPickShown(picked, mode, changeSet);
   const [preview, setPreview] = useState<AiExplainPreview | null>(null);
   const [result, setResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Outlives the changes being read again, which clears everything else.
+  const [dropped, setDropped] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [providerLabel, setProviderLabel] = useState("Checking your AI settings…");
   const [providerMode, setProviderMode] = useState<AiProviderMode>("off");
@@ -123,10 +128,11 @@ export const RecapAiLayer = memo(function RecapAiLayer({
     setPreview(null);
     setError(null);
     setResult(null);
-    if (!open) return () => { current = false; };
-    const filePath = mode === "learn" ? selection?.filePath : undefined;
-    const editIndex = mode === "learn" ? selection?.editIndex : undefined;
-    if (mode === "learn" && (!filePath || editIndex == null)) {
+    // Without a preview nothing can be sent: explaining waits for the changes being read again.
+    if (!open || checkingAgain) return () => { current = false; };
+    const filePath = shownMode === "learn" ? selection?.filePath : undefined;
+    const editIndex = shownMode === "learn" ? selection?.editIndex : undefined;
+    if (shownMode === "learn" && (!filePath || editIndex == null)) {
       return () => { current = false; };
     }
     void connectorApi.aiChangeSetPreview(projectId, sessionPaths, sourceMode, filePath, editIndex)
@@ -137,22 +143,29 @@ export const RecapAiLayer = memo(function RecapAiLayer({
         if (current) setError(String(reason));
       });
     return () => { current = false; };
-  }, [mode, open, projectId, selection, sessionPaths, sourceMode, changeSet]);
+  }, [shownMode, open, projectId, selection, sessionPaths, sourceMode, changeSet, checkingAgain]);
+
+  // An answer that arrives after the changes were read again is about other changes than the
+  // ones it would be shown with.
+  const explainable = useRef<SessionChangeSet | null>(null);
+  explainable.current = checkingAgain ? null : changeSet;
 
   async function runGuide() {
     if (!preview || preview.blocked.length > 0) return;
     setBusy(true);
     setError(null);
     setResult(null);
+    setDropped(null);
     try {
-      const next = mode === "story"
+      const next = shownMode === "story"
         ? await connectorApi.aiNarrateSessionChanges(projectId, sessionPaths, sourceMode, "vibe", "")
-        : mode === "check"
+        : shownMode === "check"
           ? await connectorApi.aiReviewChangeSet(projectId, sessionPaths, sourceMode, "vibe", "")
           : selection
             ? await connectorApi.aiExplainChange(projectId, sessionPaths, sourceMode, selection.filePath, selection.editIndex, "vibe", "")
             : null;
-      if (next) setResult(next);
+      if (next && explainable.current === changeSet) setResult(next);
+      else if (next) setDropped(ANSWER_ABOUT_EARLIER_CHANGES);
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -161,7 +174,7 @@ export const RecapAiLayer = memo(function RecapAiLayer({
   }
 
   function learnFromChange(filePath: string, editIndex: number) {
-    setSelection({ filePath, editIndex });
+    setPicked({ filePath, editIndex, changes: changeSet });
     setMode("learn");
     setOpen(true);
     // The panel sits above the change list: bring it back into view so the next step is visible.
@@ -172,17 +185,17 @@ export const RecapAiLayer = memo(function RecapAiLayer({
       <GuidePanel
         guideRef={guideRef}
         open={open}
-        mode={mode}
+        mode={shownMode}
         selection={selection}
         preview={preview}
         result={result}
-        error={error}
+        error={error ?? (busy ? null : dropped)}
         busy={busy}
         providerLabel={providerLabel}
         providerMode={providerMode}
         providerOff={providerLoaded && providerMode === "off"}
         onToggle={() => setOpen(!open)}
-        onMode={(next) => { setMode(next); if (next !== "learn") setSelection(null); }}
+        onMode={(next) => { setMode(next); setDropped(null); if (next !== "learn") setPicked(null); }}
         onRun={() => void runGuide()}
       />
   );

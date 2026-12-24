@@ -5447,6 +5447,56 @@ mod flow {
             assert!(links.iter().all(|link| link.path != ".env"));
         }
 
+        /// A file could change in the list between two readings, and then the files acted on
+        /// would not be the ones the reviewed check was compared with.
+        #[test]
+        fn the_files_come_from_the_reading_the_check_was_compared_with() {
+            use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+            let (state, root, _sources) = fixture("ch-one-reading", &["a.txt", "lib\\b.txt"]);
+            let reviewed = plan(&state);
+            // Every statement that reads a column only the accounting asks for.
+            let readings = |work: &dyn Fn(&rusqlite::Connection)| {
+                let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                state
+                    .db()
+                    .unwrap()
+                    .with_recovery_writer(|conn| {
+                        let counted = Arc::clone(&count);
+                        conn.authorizer(Some(move |context: AuthContext<'_>| {
+                            if let AuthAction::Read {
+                                table_name: "nav_item",
+                                column_name: "aggregate_bytes_partial",
+                            } = context.action
+                            {
+                                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Authorization::Allow
+                        }))?;
+                        work(conn);
+                        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                count.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let compared = readings(&|conn| {
+                assert!(fresh_plan_checked(conn, &reviewed).is_ok());
+            });
+            assert!(compared > 0);
+            for policy in [
+                ProtectedPolicy::Keep,
+                ProtectedPolicy::Refuse,
+                ProtectedPolicy::Include,
+            ] {
+                let listed = readings(&|conn| {
+                    let gathered = concrete_items_for_plan_with(conn, &reviewed, policy, true);
+                    assert_eq!(gathered.ok().unwrap().items.len(), 2);
+                });
+                assert_eq!(listed, compared);
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+
         #[test]
         fn shared_files_stay_all_counted_by_full_path_and_folders_never_listed() {
             let names: Vec<String> = (0..24).map(|index| format!("lib\\s{index}.bin")).collect();

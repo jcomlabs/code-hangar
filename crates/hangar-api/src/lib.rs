@@ -351,16 +351,16 @@ use plan_jobs::PlanJobStore;
 pub use project_summary::project_context_summary;
 #[cfg(any(feature = "agent_automation", feature = "mutation"))]
 use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "mutation")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "mutation")]
 use std::sync::Arc;
-#[cfg(feature = "agent_automation")]
-use std::sync::OnceLock;
-use std::sync::{Arc as SharedArc, Mutex, RwLock};
+use std::sync::{Arc as SharedArc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -3948,6 +3948,15 @@ fn fresh_plan_checked(
     conn: &rusqlite::Connection,
     plan: &OperationPlan,
 ) -> Result<OperationPlan, PlanRefusal> {
+    fresh_plan_and_accounting(conn, plan).map(|(current, _)| current)
+}
+
+/// [`fresh_plan_checked`], and the files that check was worked out from.
+#[cfg(feature = "mutation")]
+fn fresh_plan_and_accounting(
+    conn: &rusqlite::Connection,
+    plan: &OperationPlan,
+) -> Result<(OperationPlan, hangar_accounting::AccountingResult), PlanRefusal> {
     hangar_db::ensure_relationship_inputs_stable(conn)
         .map_err(|error| PlanRefusal::new(PlanRefusalCode::NotFullyScanned, error))?;
     hangar_db::ensure_temporary_look_complete(conn, plan.target.project_id)
@@ -3976,8 +3985,12 @@ fn fresh_plan_checked(
     // it) is cleaned through this same circuit: every check below, a backup, Recovery
     // and a question per batch. Restoring a whole look never adds it to the projects
     // (restore_catalog).
-    let current = hangar_plan::build_operation_plan(conn, plan.target.node_id, &plan.action_label)
-        .map_err(|error| PlanRefusal::new(PlanRefusalCode::Other, plan_error_to_db_error(error)))?;
+    let (current, accounting) = hangar_plan::build_operation_plan_and_accounting(
+        conn,
+        plan.target.node_id,
+        &plan.action_label,
+    )
+    .map_err(|error| PlanRefusal::new(PlanRefusalCode::Other, plan_error_to_db_error(error)))?;
     // A running link check or an incomplete scan also changes the check's
     // fingerprint. The message stays the same, but the Delete dialog names
     // the cause the person can act on.
@@ -4020,7 +4033,7 @@ fn fresh_plan_checked(
                 .to_string(),
         )));
     }
-    Ok(current)
+    Ok((current, accounting))
 }
 
 /// Re-validate a plan and read every concrete file through one no-follow
@@ -4434,10 +4447,8 @@ fn concrete_items_before_unlisted(
     include: UnlistedInclude,
 ) -> Result<(PlanItems, Option<unlisted::Pending>), PlanRefusal> {
     let include_protected = policy != ProtectedPolicy::Refuse;
-    let current = fresh_plan_checked(conn, plan)?;
-
-    let accounting = hangar_accounting::recoverable_for_target(conn, plan.target.node_id)
-        .map_err(|error| PlanRefusal::new(PlanRefusalCode::Other, DbError::from(error)))?;
+    // The files the fingerprint was just checked against, so nothing can come between.
+    let (current, accounting) = fresh_plan_and_accounting(conn, plan)?;
     if !accounting.relationship_evidence_complete || accounting.summary.partial_footprint {
         return Err(PlanRefusal::new(PlanRefusalCode::LinkCheckRunning, DbError::Message(
             "Code Hangar hasn't finished working out the sizes and links of every folder here. Nothing changed. Let the scan finish, then press Check again."
@@ -5674,6 +5685,10 @@ pub struct AppState {
     discovery_cache_path: PathBuf,
     project_snapshot: SharedArc<Mutex<ProjectSnapshotCache>>,
     project_app_state_cache: SharedArc<Mutex<ProjectAppStateCache>>,
+    /// Set to stop the window's last quick open (see [`quick_open_turn`]).
+    quick_open_turn: SharedArc<Mutex<SharedArc<AtomicBool>>>,
+    /// What the What changed screen read before, in memory only.
+    review_memory: SharedArc<project_review::ReviewMemory>,
     jobs: JobStore,
     plan_jobs: PlanJobStore,
     #[cfg(feature = "local_intelligence")]
@@ -6057,6 +6072,104 @@ type ProjectAppStates = std::collections::HashMap<String, hangar_discovery::Proj
 struct ProjectAppStateCache {
     loaded_at: Option<Instant>,
     states: ProjectAppStates,
+    /// Changes each time it is emptied or filled: a read behind an answer that began before
+    /// brings nothing back.
+    generation: u64,
+    reading_behind: bool,
+}
+
+/// What the AI apps say about each project, for the window: an answer past its time is given
+/// at once and read again behind it, because reading the AI apps' own lists takes seconds.
+/// `changed` runs when that brings something else. Only the first answer, and the first after
+/// `invalidate`, waits.
+fn known_project_app_states(
+    cache: &SharedArc<Mutex<ProjectAppStateCache>>,
+    ttl: Duration,
+    load: impl FnOnce() -> ProjectAppStates + Send + 'static,
+    changed: impl FnOnce() + Send + 'static,
+) -> ProjectAppStates {
+    fn locked(
+        cache: &Mutex<ProjectAppStateCache>,
+    ) -> std::sync::MutexGuard<'_, ProjectAppStateCache> {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    let mut known = locked(cache);
+    let Some(loaded_at) = known.loaded_at else {
+        return known.get_or_load(Instant::now(), ttl, load);
+    };
+    if loaded_at.elapsed() >= ttl && !known.reading_behind {
+        let generation = known.generation;
+        let behind = SharedArc::clone(cache);
+        known.reading_behind = thread::Builder::new()
+            .name("code-hangar-project-apps".to_string())
+            .spawn(move || {
+                let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load));
+                let mut known = locked(&behind);
+                known.reading_behind = false;
+                let (Ok(states), true) = (read, known.generation == generation) else {
+                    return;
+                };
+                let news = known.states != states;
+                known.fill(Instant::now(), states);
+                drop(known);
+                if news {
+                    changed();
+                }
+            })
+            .is_ok();
+    }
+    known.states.clone()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: what the AI apps' own lists say, instead of reading the ones on this PC.
+    static TEST_PROJECT_APP_STATES: std::cell::RefCell<Option<ProjectAppStates>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: over a minute ago the project at `path` was in use in Claude; the AI apps' own
+/// lists no longer name it. No read behind an answer is started for it.
+#[cfg(all(test, feature = "agent_automation"))]
+pub(crate) fn remember_past_app_use(state: &AppState, path: &str) {
+    // A PC that was just started has no such moment yet.
+    let loaded_at = loop {
+        match Instant::now().checked_sub(PROJECT_APP_STATE_CACHE_TTL) {
+            Some(at) => break at,
+            None => thread::sleep(Duration::from_secs(1)),
+        }
+    };
+    let used = hangar_discovery::ProjectAppState {
+        app: Some("claude".to_string()),
+        apps: vec!["claude".to_string()],
+        is_current: true,
+    };
+    let mut known = state.project_app_state_cache.lock().unwrap();
+    known.fill(
+        loaded_at,
+        [(hangar_discovery::project_path_key(path), used)].into(),
+    );
+    known.reading_behind = true;
+    TEST_PROJECT_APP_STATES.with(|states| *states.borrow_mut() = Some(ProjectAppStates::new()));
+}
+
+fn read_project_app_states() -> ProjectAppStates {
+    #[cfg(test)]
+    if let Some(states) = TEST_PROJECT_APP_STATES.with(|states| states.borrow().clone()) {
+        return states;
+    }
+    hangar_discovery::project_app_states()
+}
+
+/// Told when the window's project list has newer AI app marks to show.
+pub type ProjectAppsListener = dyn Fn() + Send + Sync;
+static PROJECT_APPS_LISTENER: OnceLock<Box<ProjectAppsListener>> = OnceLock::new();
+
+/// The desktop's listener, set once as it starts (see [`projects_list`]).
+pub fn set_project_apps_listener(listener: Box<ProjectAppsListener>) -> bool {
+    PROJECT_APPS_LISTENER.set(listener).is_ok()
 }
 
 #[derive(Default)]
@@ -6081,14 +6194,20 @@ impl ProjectAppStateCache {
         }
 
         let states = load();
-        self.loaded_at = Some(now);
-        self.states.clone_from(&states);
+        self.fill(now, states.clone());
         states
+    }
+
+    fn fill(&mut self, now: Instant, states: ProjectAppStates) {
+        self.loaded_at = Some(now);
+        self.states = states;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn invalidate(&mut self) {
         self.loaded_at = None;
         self.states.clear();
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -6419,6 +6538,8 @@ impl AppState {
             discovery_cache_path: db_path.with_extension("discovery.dpapi"),
             project_snapshot: SharedArc::new(Mutex::new(ProjectSnapshotCache::default())),
             project_app_state_cache: SharedArc::new(Mutex::new(ProjectAppStateCache::default())),
+            quick_open_turn: SharedArc::default(),
+            review_memory: SharedArc::default(),
             jobs: JobStore::default(),
             plan_jobs: PlanJobStore::default(),
             #[cfg(feature = "local_intelligence")]
@@ -6467,6 +6588,8 @@ impl AppState {
             discovery_cache_path: db_path_ref.with_extension("discovery.dpapi"),
             project_snapshot: SharedArc::new(Mutex::new(ProjectSnapshotCache::default())),
             project_app_state_cache: SharedArc::new(Mutex::new(ProjectAppStateCache::default())),
+            quick_open_turn: SharedArc::default(),
+            review_memory: SharedArc::default(),
             jobs: JobStore::default(),
             plan_jobs: PlanJobStore::default(),
             #[cfg(feature = "local_intelligence")]
@@ -6625,6 +6748,8 @@ impl AppState {
             discovery_cache_path: PathBuf::new(),
             project_snapshot: SharedArc::new(Mutex::new(ProjectSnapshotCache::default())),
             project_app_state_cache: SharedArc::new(Mutex::new(ProjectAppStateCache::default())),
+            quick_open_turn: SharedArc::default(),
+            review_memory: SharedArc::default(),
             jobs: JobStore::default(),
             plan_jobs: PlanJobStore::default(),
             #[cfg(feature = "local_intelligence")]
@@ -6762,6 +6887,7 @@ impl AppState {
             .generation
     }
 
+    #[cfg(any(test, feature = "agent_automation"))]
     fn project_app_states(&self) -> ProjectAppStates {
         self.project_app_state_cache
             .lock()
@@ -6769,7 +6895,7 @@ impl AppState {
             .get_or_load(
                 Instant::now(),
                 PROJECT_APP_STATE_CACHE_TTL,
-                hangar_discovery::project_app_states,
+                read_project_app_states,
             )
     }
 
@@ -6782,6 +6908,9 @@ impl AppState {
 
     fn invalidate_project_caches(&self) {
         self.invalidate_project_app_state_cache();
+        // Start over and removing a project end here too: neither may leave what a
+        // conversation changed in memory.
+        self.review_memory.forget_everything();
         // The on-disk snapshot is a cold-start optimization, not an authority. Replace
         // it with an encrypted empty snapshot after catalog mutation so a crash before
         // the next project-list refresh cannot resurrect deleted ids on restart.
@@ -9861,7 +9990,7 @@ fn run_automation_method(
             ensure_automation_project(agent, params.project_id)?;
             let project = project_get(state, params.project_id)?
                 .ok_or_else(|| "Project was not found.".to_string())?;
-            let context = project_context_files(state, params.project_id)?;
+            let context = context_files_for_app(state, params.project_id)?;
             serde_json::to_value(serde_json::json!({
                 "project": project,
                 "contextFiles": context,
@@ -10089,9 +10218,14 @@ fn run_automation_method(
             ensure_automation_scope(agent, "read_structure")?;
             let params: AutomationProjectParams = parse_automation_params(params)?;
             ensure_automation_project(agent, params.project_id)?;
-            let files = project_context_files(state, params.project_id)?;
-            serde_json::to_value(serde_json::json!({ "contextFiles": files }))
-                .map_err(|error| error.to_string())
+            let project = project_get(state, params.project_id)?
+                .ok_or_else(|| "Project was not found.".to_string())?;
+            let files = context_files_for_app(state, params.project_id)?;
+            serde_json::to_value(serde_json::json!({
+                "contextFiles": files,
+                "contextCount": project.context_count
+            }))
+            .map_err(|error| error.to_string())
         }
         hangar_agent::AgentMethod::ListProjectNav => {
             ensure_automation_scope(agent, "read_structure")?;
@@ -10212,11 +10346,11 @@ fn run_automation_method(
                     performance_mode: None,
                 },
             )?;
-            // The query already filters to project_id; this is belt-and-suspenders.
+            // The query already filters to project_id; this is belt-and-suspenders. `total`
+            // stays the query's own count of every match, not only the ones returned.
             candidates
                 .candidates
                 .retain(|candidate| agent.project_ids.contains(&candidate.project_id));
-            candidates.total = candidates.candidates.len() as i64;
             serde_json::to_value(candidates).map_err(|error| error.to_string())
         }
         hangar_agent::AgentMethod::NodeOrphanStatus => {
@@ -10243,7 +10377,9 @@ fn run_automation_method(
                     project_id: Some(params.project_id),
                     file_kind: params.file_kind,
                     current_file_node_id: None,
-                    limit: params.limit,
+                    // Every group: they are all worked out anyway, and only the ones this app
+                    // may see count towards its limit and the total.
+                    limit: Some(0),
                     include_fixture_projects: true,
                     performance_mode: None,
                 },
@@ -10260,6 +10396,10 @@ fn run_automation_method(
                 group.members.len() >= 2
             });
             result.total = result.groups.len() as i64;
+            let wanted = params.limit.unwrap_or(25);
+            if wanted > 0 {
+                result.groups.truncate(wanted);
+            }
             let mut value = serde_json::to_value(result).map_err(|error| error.to_string())?;
             // A group's partial hash is a hash of its files' first bytes: it lets an app
             // confirm a guess of them. Without read_body the group (size, members, reason)
@@ -10605,10 +10745,11 @@ fn automation_history_search(
     // opt-in even when it is the first call of a fresh process.
     sync_wsl_scan_flag(state);
     let roots = registered_roots_for_state(state)?;
-    let report = hangar_discovery::discover_known_projects(
+    let report = shared_session_inventory(
         &roots,
         DiscoveryOptions {
-            limit: 0,
+            // Only the conversations are used, so no other found folder is measured.
+            limit: 1,
             session_limit: 0,
             include_loose_sessions: false,
             include_agents: true,
@@ -10618,8 +10759,20 @@ fn automation_history_search(
     let needle = query.to_ascii_lowercase();
     let limit = params.limit.unwrap_or(20).clamp(1, 50);
     let mut hits = Vec::new();
-    for session in report.sessions.into_iter().take(1000) {
-        if !automation_history_session_is_authorized(agent, project_id, &session, &roots) {
+    let authorized = |session: &hangar_core::SessionDiscoveryCandidate| {
+        automation_history_session_is_authorized(agent, project_id, session, &roots)
+    };
+    let readable = hangar_discovery::with_identities_kept(|| {
+        report
+            .sessions
+            .into_iter()
+            .take(1000)
+            .filter(&authorized)
+            .collect::<Vec<_>>()
+    });
+    for session in readable {
+        // Asked again from the disk as it is now, right before its text is read.
+        if !hangar_discovery::with_identities_kept(|| authorized(&session)) {
             continue;
         }
         let preview = match session_preview(session.path.clone(), false) {
@@ -11530,22 +11683,35 @@ fn reg_read_sz(key: windows_sys::Win32::System::Registry::HKEY, value: &str) -> 
     }
 }
 
+/// The window's project list. It never waits for the AI apps' own lists once they were read:
+/// it shows what they last said, and [`set_project_apps_listener`]'s listener is told when
+/// they say something else.
 pub fn projects_list(state: &AppState) -> Result<Vec<ProjectSummary>, String> {
-    sync_wsl_scan_flag(state);
-    let cache_generation = state.project_cache_generation();
-    let mut projects = state.db()?.projects_list().map_err(to_message)?;
-    enrich_antigravity_names(&mut projects);
-    enrich_current_state(state, &mut projects);
-    state.write_project_cache_if_generation(&projects, cache_generation);
-    Ok(projects)
+    list_projects(state, Db::projects_list, enrich_known_state)
 }
 
+/// [`projects_list`] from the window's quicker question.
 pub fn projects_list_lite(state: &AppState) -> Result<Vec<ProjectSummary>, String> {
+    list_projects(state, Db::projects_list_lite, enrich_known_state)
+}
+
+/// [`projects_list_lite`] for an answer that nothing corrects later: what an AI app is told,
+/// and the facts a removal is judged by. It waits rather than say what was true a while ago.
+#[cfg(feature = "agent_automation")]
+pub(crate) fn projects_list_lite_current(state: &AppState) -> Result<Vec<ProjectSummary>, String> {
+    list_projects(state, Db::projects_list_lite, enrich_current_state)
+}
+
+fn list_projects(
+    state: &AppState,
+    read: fn(&Db) -> hangar_db::DbResult<Vec<ProjectSummary>>,
+    enrich: fn(&AppState, &mut [ProjectSummary]),
+) -> Result<Vec<ProjectSummary>, String> {
     sync_wsl_scan_flag(state);
     let cache_generation = state.project_cache_generation();
-    let mut projects = state.db()?.projects_list_lite().map_err(to_message)?;
+    let mut projects = read(&state.db()?).map_err(to_message)?;
     enrich_antigravity_names(&mut projects);
-    enrich_current_state(state, &mut projects);
+    enrich(state, &mut projects);
     state.write_project_cache_if_generation(&projects, cache_generation);
     Ok(projects)
 }
@@ -11558,8 +11724,25 @@ pub fn projects_list_lite(state: &AppState) -> Result<Vec<ProjectSummary>, Strin
 /// per 60-second window, with explicit invalidation after catalog/WSL-setting changes.
 /// Best-effort: a project whose path no registry claims simply keeps
 /// `app = None` / `is_current = false`.
+#[cfg(any(test, feature = "agent_automation"))]
 fn enrich_current_state(state: &AppState, projects: &mut [ProjectSummary]) {
     let states = state.project_app_states();
+    apply_project_app_states(projects, &states);
+}
+
+/// [`enrich_current_state`] with what is already known, however old: after 60 seconds the
+/// sources are read again behind the answer, not before it.
+fn enrich_known_state(state: &AppState, projects: &mut [ProjectSummary]) {
+    let states = known_project_app_states(
+        &state.project_app_state_cache,
+        PROJECT_APP_STATE_CACHE_TTL,
+        read_project_app_states,
+        || {
+            if let Some(listener) = PROJECT_APPS_LISTENER.get() {
+                listener();
+            }
+        },
+    );
     apply_project_app_states(projects, &states);
 }
 
@@ -12047,7 +12230,12 @@ fn same_local_path(left: &str, right: &str) -> bool {
 /// spelling exactly as supplied; fail-closed callers must not assume that a
 /// case-only variation names the same future object.
 pub(crate) fn comparable_local_path(path: &Path) -> String {
-    if let Some(identity) = direct_local_object_identity(path) {
+    comparable_path_key(path, direct_local_object_identity(path))
+}
+
+/// [`comparable_local_path`] when the caller already knows what is at `path`.
+fn comparable_path_key(path: &Path, object: Option<DirectLocalObjectIdentity>) -> String {
+    if let Some(identity) = object {
         return format!(
             "native:{}:{}:{}",
             identity.volume_id,
@@ -12072,6 +12260,31 @@ struct DirectLocalObjectIdentity {
     directory: bool,
 }
 
+impl DirectLocalObjectIdentity {
+    /// `identity` is what Windows says about `path` itself, whose folders the caller has
+    /// proved plain and local.
+    fn of(path: &Path, identity: hangar_core::FileIdentity) -> Option<Self> {
+        if identity.inaccessible || identity.is_symlink || identity.is_reparse {
+            return None;
+        }
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            return None;
+        }
+        Some(Self {
+            volume_id: identity.volume_id?,
+            inode_key: identity.inode_key?,
+            directory: metadata.is_dir(),
+        })
+    }
+
+    /// Whether `path` is this same object.
+    fn is_at(&self, path: &Path, identity: &hangar_core::FileIdentity) -> bool {
+        identity.inode_key.as_ref() == Some(&self.inode_key)
+            && Self::of(path, identity.clone()).as_ref() == Some(self)
+    }
+}
+
 fn direct_local_object_identity(path: &Path) -> Option<DirectLocalObjectIdentity> {
     // Identity lookup must never be the operation that contacts a generic UNC
     // server, wakes WSL or follows a mapped network drive. Callers that support
@@ -12081,23 +12294,28 @@ fn direct_local_object_identity(path: &Path) -> Option<DirectLocalObjectIdentity
         return None;
     }
     hangar_fs::validate_local_content_ancestors(path).ok()?;
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() && !metadata.is_dir() {
-        return None;
-    }
-    let identity = hangar_fs::inspect_path_identity(path);
-    if identity.inaccessible || identity.is_symlink || identity.is_reparse {
-        return None;
-    }
-    Some(DirectLocalObjectIdentity {
-        volume_id: identity.volume_id?,
-        inode_key: identity.inode_key?,
-        directory: metadata.is_dir(),
-    })
+    DirectLocalObjectIdentity::of(path, hangar_fs::inspect_path_identity(path))
 }
 
 pub fn project_get(state: &AppState, project_id: i64) -> Result<Option<ProjectDetail>, String> {
     state.db()?.project_get(project_id).map_err(to_message)
+}
+
+/// The most project docs an AI app is given at once: an app shows its model only so much of an
+/// answer, and with twice as many the whole list was put aside instead.
+#[cfg(feature = "agent_automation")]
+pub(crate) const CONTEXT_FILES_FOR_APPS: usize = 80;
+
+/// The main project docs, for an AI app. `ProjectDetail::context_count` says how many there are
+/// in all, and goes with them in each answer.
+#[cfg(feature = "agent_automation")]
+pub(crate) fn context_files_for_app(
+    state: &AppState,
+    project_id: i64,
+) -> Result<Vec<ContextFile>, String> {
+    let mut files = project_context_files(state, project_id)?;
+    files.truncate(CONTEXT_FILES_FOR_APPS);
+    Ok(files)
 }
 
 pub fn project_nav_tree(state: &AppState, project_id: i64) -> Result<Vec<NavItem>, String> {
@@ -16324,6 +16542,35 @@ pub fn quick_open(
         .map_err(to_message)
 }
 
+/// The window's turn to search: taking it stops the search before, whose answer the window
+/// no longer waits for. Take it as the search is asked for, not when a worker gets to it.
+pub fn quick_open_turn(state: &AppState) -> SharedArc<AtomicBool> {
+    let turn = SharedArc::new(AtomicBool::new(false));
+    let before = std::mem::replace(
+        &mut *state
+            .quick_open_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        SharedArc::clone(&turn),
+    );
+    before.store(true, Ordering::Relaxed);
+    turn
+}
+
+/// [`quick_open`] as the person types, until a newer search takes its turn. AI apps' searches
+/// have no turn: they stop nobody's search, and nobody stops theirs.
+pub fn quick_open_typed(
+    state: &AppState,
+    query: String,
+    limit: Option<usize>,
+    turn: &SharedArc<AtomicBool>,
+) -> Result<Vec<QuickOpenResult>, String> {
+    state
+        .db()?
+        .quick_open_interruptible(&query, limit.unwrap_or(20), Some(turn))
+        .map_err(to_message)
+}
+
 pub fn performance_set_mode(mode: Option<String>) -> Result<(), String> {
     performance::set_global_mode(PerformanceMode::parse(mode.as_deref()));
     Ok(())
@@ -17061,11 +17308,7 @@ fn unreadable_session_store_preview(
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.clone());
-    let text = format!(
-        "Code Hangar couldn't read these conversations right now. The app may be using them, or \
-         they're saved in a way this version of Code Hangar can't read yet. Close the app and try \
-         again. The conversation itself is unchanged. File: {path}"
-    );
+    let text = unreadable_session_store_note(&path);
     SessionPreview {
         path,
         display_name,
@@ -17080,6 +17323,74 @@ fn unreadable_session_store_preview(
         revealed: reveal,
         created_ms,
         modified_ms,
+    }
+}
+
+fn unreadable_session_store_note(path: &str) -> String {
+    format!(
+        "Code Hangar couldn't read these conversations right now. The app may be using them, or \
+         they're saved in a way this version of Code Hangar can't read yet. Close the app and try \
+         again. The conversation itself is unchanged. File: {path}"
+    )
+}
+
+fn unknown_session_format_note(path: &str) -> String {
+    format!(
+        "This conversation is saved in a format Code Hangar can't show as text yet, so there's \
+         nothing to show here. The conversation itself is unchanged: open it in the app it \
+         belongs to. File: {path}"
+    )
+}
+
+/// Whether a preview holds a note in place of the conversation, because it couldn't be read.
+/// A database that is busy can give either note.
+fn session_preview_is_unread(preview: &SessionPreview) -> bool {
+    preview.text == unreadable_session_store_note(&preview.path)
+        || preview.text == unknown_session_format_note(&preview.path)
+}
+
+/// The conversation files being read right now (see [`ConversationFileTurn`]).
+static CONVERSATION_FILES_READ: (Mutex<BTreeSet<PathBuf>>, Condvar) =
+    (Mutex::new(BTreeSet::new()), Condvar::new());
+
+/// One reader at a time for each conversation file, whoever asks: the person, a search or an
+/// AI app. One database can hold every conversation of an app, and readers that open it at the
+/// same moment make each other wait; one that waits too long comes back without the text.
+struct ConversationFileTurn(PathBuf);
+
+impl ConversationFileTurn {
+    /// The file's turn, or `None` when `give_up` says so first (asked again now and then).
+    fn wait_for(file: &Path, mut give_up: impl FnMut() -> bool) -> Option<Self> {
+        let (reading, ended) = &CONVERSATION_FILES_READ;
+        let mut reading = reading
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while reading.contains(file) {
+            if give_up() {
+                return None;
+            }
+            reading = ended
+                .wait_timeout(reading, Duration::from_millis(50))
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+        reading.insert(file.to_path_buf());
+        Some(Self(file.to_path_buf()))
+    }
+}
+
+/// How long opening a conversation waits for its file before reading it all the same: a
+/// search can queue many readers on one database, and the person is looking at the window.
+const PERSON_WAITS_FOR_A_FILE: Duration = Duration::from_millis(200);
+
+impl Drop for ConversationFileTurn {
+    fn drop(&mut self) {
+        let (reading, ended) = &CONVERSATION_FILES_READ;
+        reading
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.0);
+        ended.notify_all();
     }
 }
 
@@ -17271,6 +17582,37 @@ pub fn project_review_receipt_export(
 /// never become an arbitrary file reader. Results are transient and are never
 /// written to SQLite, FTS, persistent caches or logs.
 pub fn session_preview_window(
+    path: String,
+    reveal: bool,
+    max_bytes: Option<u64>,
+    load_full: bool,
+) -> Result<SessionPreview, String> {
+    let (canonical, _) = resolve_allowed_session_file(&path)?;
+    let asked = Instant::now();
+    let _turn = ConversationFileTurn::wait_for(&canonical, || {
+        !hangar_core::answering_ai_app() && asked.elapsed() >= PERSON_WAITS_FOR_A_FILE
+    });
+    session_preview_read(path, reveal, max_bytes, load_full)
+}
+
+/// A whole conversation for a search, in its file's turn. `None` when the search was stopped
+/// while waiting: nothing is read then.
+pub(crate) fn session_preview_for_search(
+    path: String,
+    stopped: impl Fn() -> bool,
+) -> Option<Result<SessionPreview, String>> {
+    let canonical = match resolve_allowed_session_file(&path) {
+        Ok((canonical, _)) => canonical,
+        Err(error) => return Some(Err(error)),
+    };
+    let _turn = ConversationFileTurn::wait_for(&canonical, &stopped)?;
+    if stopped() {
+        return None;
+    }
+    Some(session_preview_read(path, false, None, true))
+}
+
+fn session_preview_read(
     path: String,
     reveal: bool,
     max_bytes: Option<u64>,
@@ -17601,11 +17943,7 @@ pub fn session_preview_window(
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
-        let text = format!(
-            "This conversation is saved in a format Code Hangar can't show as text yet, so there's \
-             nothing to show here. The conversation itself is unchanged: open it in the app it \
-             belongs to. File: {path}"
-        );
+        let text = unknown_session_format_note(&path);
         return Ok(SessionPreview {
             path,
             display_name,
@@ -18289,6 +18627,7 @@ pub fn orphan_asset_search(
         include_partial: request.include_partial.unwrap_or(false),
         include_fixture_projects: request.include_fixture_projects,
         limit: request.limit.unwrap_or(50),
+        largest_first: hangar_core::answering_ai_app(),
     };
     let db = state.db()?;
     match cancel {
@@ -18436,10 +18775,12 @@ pub fn project_discovery_report(
         include_loose_sessions,
         include_agents,
         include_technical_candidates,
-        false,
+        hangar_discovery::discover_known_projects,
     )
 }
 
+/// The AI conversations on this PC. The same question asked again while it is being answered
+/// waits for that answer (see [`shared_session_inventory`]).
 pub fn project_session_inventory(
     state: &AppState,
     limit: Option<usize>,
@@ -18455,8 +18796,49 @@ pub fn project_session_inventory(
         include_loose_sessions,
         include_agents,
         include_technical_candidates,
-        true,
+        shared_session_inventory,
     )
+}
+
+type ReportBeingRead = SharedArc<OnceLock<ProjectDiscoveryReport>>;
+
+/// The conversation lists being read right now, each under the question it answers.
+static LISTS_BEING_READ: Mutex<BTreeMap<String, ReportBeingRead>> = Mutex::new(BTreeMap::new());
+
+/// The conversation list for these projects and options. Reading it goes through every AI
+/// app's store, so two of the same at once would only slow each other down.
+fn shared_session_inventory(
+    roots: &[RegisteredRoot],
+    options: DiscoveryOptions,
+) -> ProjectDiscoveryReport {
+    let wsl = hangar_discovery::wsl_scan_enabled();
+    read_once_at_a_time(format!("{roots:?} {options:?} {wsl}"), || {
+        hangar_discovery::discover_session_inventory(roots, options)
+    })
+}
+
+/// `read`, or the answer of the same question when it is being read right now. Nothing is kept:
+/// a question asked once an answer is ready reads again.
+fn read_once_at_a_time(
+    question: String,
+    read: impl FnOnce() -> ProjectDiscoveryReport,
+) -> ProjectDiscoveryReport {
+    let being_read = || {
+        LISTS_BEING_READ
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    let list = {
+        let mut lists = being_read();
+        let list = lists.entry(question).or_default();
+        if list.get().is_some() {
+            *list = ReportBeingRead::default();
+        }
+        SharedArc::clone(list)
+    };
+    let report = list.get_or_init(read).clone();
+    being_read().retain(|_, other| !SharedArc::ptr_eq(other, &list));
+    report
 }
 
 // The Find all my projects runs that can be stopped now, by run number. Only the
@@ -18650,7 +19032,7 @@ fn project_discovery_report_scoped(
     include_loose_sessions: Option<bool>,
     include_agents: Option<bool>,
     include_technical_candidates: Option<bool>,
-    session_inventory_only: bool,
+    discover: impl FnOnce(&[RegisteredRoot], DiscoveryOptions) -> ProjectDiscoveryReport,
 ) -> Result<ProjectDiscoveryReport, String> {
     // Push the persisted WSL opt-in into the runtime gate first: on a fresh
     // process an opted-in user's first discovery call would otherwise silently
@@ -18660,11 +19042,6 @@ fn project_discovery_report_scoped(
 
     let candidate_limit = limit.unwrap_or(100).min(500);
     let session_limit = session_limit.unwrap_or(candidate_limit).min(5_000);
-    let discover = if session_inventory_only {
-        hangar_discovery::discover_session_inventory
-    } else {
-        hangar_discovery::discover_known_projects
-    };
     Ok(discover(
         &registered_roots,
         DiscoveryOptions {
@@ -19456,9 +19833,32 @@ pub(crate) fn local_path_is_within(path: &Path, root: &Path) -> bool {
     else {
         return false;
     };
-    path.ancestors().any(|ancestor| {
-        direct_local_object_identity(ancestor).is_some_and(|candidate| candidate == root_identity)
-    })
+    // Every folder of a path is on the same drive, so one answer about the drive is enough.
+    hangar_fs::local_metadata_probe_allowed(path)
+        && walk_reaches(path, &root_identity, hangar_fs::inspect_path_identity)
+}
+
+/// Whether `root` is `path` or a folder above it, in one walk from the drive down. A folder
+/// proves containment only while everything above it is a plain folder on this PC, so the walk
+/// ends at the first one that isn't. Asking about each folder on its own would prove everything
+/// above it again each time.
+fn walk_reaches(
+    path: &Path,
+    root: &DirectLocalObjectIdentity,
+    mut inspect: impl FnMut(&Path) -> hangar_core::FileIdentity,
+) -> bool {
+    let mut folders = path.ancestors().collect::<Vec<_>>();
+    folders.reverse();
+    for folder in folders {
+        let identity = inspect(folder);
+        if root.is_at(folder, &identity) {
+            return true;
+        }
+        if !hangar_fs::identity_allows_local_content(&identity) {
+            return false;
+        }
+    }
+    false
 }
 
 fn relative_shell_path(root: &Path, target: &Path) -> Result<String, String> {
@@ -32624,6 +33024,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two of the same question at once read the conversation stores once. Nothing outlives the
+    /// answer: the next question reads again, even after a read that failed.
+    #[test]
+    fn the_same_question_waits_for_the_list_being_read_and_nothing_is_kept() {
+        let list = |total_sessions| ProjectDiscoveryReport {
+            candidates: Vec::new(),
+            sessions: Vec::new(),
+            searched_locations: Vec::new(),
+            duration_ms: 0,
+            total_candidates: 0,
+            total_sessions,
+        };
+        let ask = |question: &str, answer| {
+            read_once_at_a_time(question.to_string(), || list(answer)).total_sessions
+        };
+        let asking = || {
+            let lists = LISTS_BEING_READ.lock().unwrap();
+            // The map holds it too.
+            lists
+                .get("a")
+                .map_or(0, |list| SharedArc::strong_count(list) - 1)
+        };
+        let (started, first_started) = std::sync::mpsc::channel();
+        let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Dropped if a check below fails, so the first read never waits for ever.
+            let finish = finish;
+            let first = scope.spawn(move || {
+                read_once_at_a_time("a".to_string(), || {
+                    started.send(()).unwrap();
+                    may_finish.recv().unwrap();
+                    list(1)
+                })
+                .total_sessions
+            });
+            first_started.recv().unwrap();
+            let second = scope.spawn(|| ask("a", 2));
+            let began = Instant::now();
+            while asking() < 2 {
+                assert!(began.elapsed() < Duration::from_secs(60), "nobody joined");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(ask("b", 3), 3, "another question doesn't wait");
+            finish.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), 1);
+            assert_eq!(second.join().unwrap(), 1, "the answer already being read");
+        });
+        assert_eq!(asking(), 0);
+        assert_eq!(ask("a", 4), 4, "asked after the answer, so read again");
+        let failed = std::panic::catch_unwind(|| {
+            read_once_at_a_time("a".to_string(), || panic!("a made-up failure"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(ask("a", 5), 5);
+    }
+
     #[test]
     fn binary_session_head_is_sniffed_and_never_rendered_as_text() {
         // Protobuf-ish bytes, as an Antigravity `.pb` conversation head looks:
@@ -32918,6 +33374,105 @@ mod tests {
         assert_eq!(stale["c:/work/fixture"].app.as_deref(), Some("opencode"));
     }
 
+    /// The window's list gets an answer past its time at once, and the slow read happens
+    /// behind it, once. The window is told only when that says something else.
+    #[test]
+    fn an_expired_app_state_answers_the_window_at_once_and_is_read_again_behind() {
+        let cache = SharedArc::new(Mutex::new(ProjectAppStateCache::default()));
+        let told = SharedArc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The read behind waits at `gate`, so an answer that waited for it would hang here.
+        let ask = |ttl: Duration, app: &'static str, gate: &SharedArc<std::sync::Barrier>| {
+            let gate = SharedArc::clone(gate);
+            let told = SharedArc::clone(&told);
+            known_project_app_states(
+                &cache,
+                ttl,
+                move || {
+                    gate.wait();
+                    app_states_fixture(app)
+                },
+                move || {
+                    told.fetch_add(1, Ordering::SeqCst);
+                },
+            )["c:/work/fixture"]
+                .app
+                .clone()
+                .unwrap()
+        };
+        let open = SharedArc::new(std::sync::Barrier::new(1));
+        let closed = || SharedArc::new(std::sync::Barrier::new(2));
+        let settle = || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while cache.lock().unwrap().reading_behind {
+                assert!(Instant::now() < deadline, "the read behind never ended");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // Nothing known yet: the first answer waits.
+        assert_eq!(ask(Duration::ZERO, "claude", &open), "claude");
+
+        let gate = closed();
+        assert_eq!(ask(Duration::ZERO, "codex", &gate), "claude");
+        // Asked again meanwhile: the same answer, and no second read.
+        assert_eq!(ask(Duration::ZERO, "never", &open), "claude");
+        gate.wait();
+        settle();
+        assert_eq!(ask(Duration::MAX, "never", &open), "codex");
+        // Told just after the new answer is in place.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while told.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the window was never told");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // The same news again is no news.
+        ask(Duration::ZERO, "codex", &open);
+        settle();
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+
+        // A read that began before the memory was emptied brings nothing back.
+        let gate = closed();
+        ask(Duration::ZERO, "old", &gate);
+        cache.lock().unwrap().invalidate();
+        gate.wait();
+        settle();
+        assert!(cache.lock().unwrap().states.is_empty());
+        assert_eq!(ask(Duration::MAX, "omp", &open), "omp");
+
+        // Nor does it replace what an answer that did wait has read since.
+        let gate = closed();
+        ask(Duration::ZERO, "old", &gate);
+        cache
+            .lock()
+            .unwrap()
+            .get_or_load(Instant::now(), Duration::ZERO, || {
+                app_states_fixture("opencode")
+            });
+        gate.wait();
+        settle();
+        assert_eq!(ask(Duration::MAX, "never", &open), "opencode");
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+    }
+
+    /// Typing on stops the search before it, and an AI app's search stays out of it.
+    #[test]
+    fn a_newer_quick_open_stops_only_the_window_search_before_it() {
+        let state = AppState::memory().unwrap();
+        let search = |turn: &SharedArc<AtomicBool>| {
+            quick_open_typed(&state, "readme".to_string(), Some(20), turn)
+        };
+        let first = quick_open_turn(&state);
+        let found = search(&first).unwrap();
+        assert!(!found.is_empty());
+        let second = quick_open_turn(&state);
+        assert!(search(&first).unwrap_err().contains("Cancelled"));
+        assert_eq!(
+            quick_open(&state, "readme".to_string(), Some(20)).unwrap(),
+            found
+        );
+        assert_eq!(search(&second).unwrap(), found);
+    }
+
     #[test]
     fn project_app_state_cache_invalidation_forces_reload() {
         let mut cache = ProjectAppStateCache::default();
@@ -33071,6 +33626,89 @@ mod tests {
 
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(outside);
+    }
+
+    /// One walk from the drive down gives the answer that proving each folder on its own
+    /// gives, and asks Windows about each folder once.
+    #[cfg(windows)]
+    #[test]
+    fn containment_in_one_walk_answers_as_proving_each_folder_does() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Project");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(root.join("src").join("deep")).unwrap();
+        fs::create_dir_all(outside.join("src")).unwrap();
+        fs::write(root.join("src").join("a.txt"), "a").unwrap();
+        fs::write(outside.join("src").join("a.txt"), "b").unwrap();
+        let link = |at: &Path, to: &Path| {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(at)
+                .arg(to)
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+        };
+        link(&root.join("leads-out"), &outside);
+        link(&temp.path().join("leads-in"), &root);
+
+        let each_on_its_own = |path: &Path| {
+            let wanted = direct_local_object_identity(&root).filter(|value| value.directory);
+            wanted.is_some()
+                && path
+                    .ancestors()
+                    .any(|folder| direct_local_object_identity(folder) == wanted)
+        };
+        let upper = PathBuf::from(root.to_string_lossy().to_uppercase());
+        let slashes = PathBuf::from(root.to_string_lossy().replace('\\', "/"));
+        let verbatim = PathBuf::from(format!(r"\\?\{}", root.to_string_lossy()));
+        for (path, inside) in [
+            (root.clone(), true),
+            (root.join("src").join("a.txt"), true),
+            (root.join("src").join("gone").join("b.txt"), true),
+            (upper.join("SRC").join("A.TXT"), true),
+            (slashes.join("src/a.txt"), true),
+            (verbatim.join("src").join("a.txt"), true),
+            (root.join("leads-out").join("src").join("a.txt"), true),
+            (outside.join("src").join("a.txt"), false),
+            (outside.join("gone").join("a.txt"), false),
+            (temp.path().to_path_buf(), false),
+            (temp.path().join("leads-in"), false),
+            (
+                temp.path().join("leads-in").join("src").join("a.txt"),
+                false,
+            ),
+            (PathBuf::from(r"C:\"), false),
+            (PathBuf::from(r"\\server.invalid\share\a.txt"), false),
+        ] {
+            assert_eq!(each_on_its_own(&path), inside, "{}", path.display());
+            assert_eq!(
+                local_path_is_within(&path, &root),
+                inside,
+                "{}",
+                path.display()
+            );
+        }
+
+        let wanted = direct_local_object_identity(&root).unwrap();
+        let mut asked = Vec::new();
+        let far = outside.join("src").join("a.txt");
+        assert!(!walk_reaches(&far, &wanted, |folder| {
+            asked.push(folder.to_path_buf());
+            hangar_fs::inspect_path_identity(folder)
+        }));
+        assert_eq!(asked.len(), far.ancestors().count());
+        // It ends at the link, and never looks at anything behind it.
+        asked.clear();
+        assert!(!walk_reaches(
+            &temp.path().join("leads-in").join("src").join("a.txt"),
+            &wanted,
+            |folder| {
+                asked.push(folder.to_path_buf());
+                hangar_fs::inspect_path_identity(folder)
+            }
+        ));
+        assert_eq!(asked.last(), Some(&temp.path().join("leads-in")));
     }
 
     #[test]

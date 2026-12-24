@@ -594,6 +594,7 @@ fn discover_known_projects_with(
         return None;
     }
     let _folder_memo = ScanFolderMemo::enter();
+    let _identities = KeptIdentities::enter();
     let mut candidates: BTreeMap<String, CandidateBuilder> = BTreeMap::new();
     let mut sessions: BTreeMap<String, SessionBuilder> = BTreeMap::new();
     let searched_locations = scan_inventory_sources(
@@ -614,7 +615,9 @@ fn discover_known_projects_with(
         return None;
     }
 
-    mark_registered_state(&mut candidates, registered_roots);
+    // Which project holds a folder is decided from identities proved in this step, never
+    // from ones kept since the stores were read.
+    with_identities_kept(|| mark_registered_state(&mut candidates, registered_roots));
     // Projects come from registries and real sessions, never folder heuristics
     // alone — this is what stops random folders showing up as projects.
     candidates.retain(|_, builder| {
@@ -640,7 +643,7 @@ fn discover_known_projects_with(
     if discovery_cancelled() {
         return None;
     }
-    let mut sessions = finalize_sessions(sessions, registered_roots);
+    let mut sessions = with_identities_kept(|| finalize_sessions(sessions, registered_roots));
     filter_sessions_by_options(&mut sessions, &options);
     let total_sessions = sessions.len() as u64;
     truncate_to_limit(&mut sessions, options.session_limit);
@@ -4474,7 +4477,8 @@ where
 
     let mut blocks: Vec<String> = Vec::new();
     let mut total = 0usize;
-    for header in &headers[start..] {
+    // Newest first, so a limit on size leaves out the oldest turns, never the latest.
+    for header in headers[start..].iter().rev() {
         let Some(id) = header.get("bubbleId").and_then(|value| value.as_str()) else {
             continue;
         };
@@ -4505,6 +4509,7 @@ where
     if blocks.is_empty() {
         return None;
     }
+    blocks.reverse();
     let mut text = String::with_capacity(total + 128);
     if truncated {
         text.push_str(
@@ -8922,7 +8927,10 @@ fn discovery_metadata_directory_exists(path: &Path) -> bool {
             path,
             |facts| facts.directory_exists,
             |facts, exists| facts.directory_exists = Some(exists),
-            || discovery_metadata_directory_exists_now(path),
+            || {
+                discovery_metadata_entry_exists(path)
+                    && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+            },
         )
 }
 
@@ -8930,8 +8938,19 @@ fn discovery_metadata_entry_exists(path: &Path) -> bool {
     discovery_metadata_entry_exists_with(
         path,
         wsl_scan_enabled(),
-        hangar_fs::local_metadata_entry_exists,
+        |path| hangar_fs::local_metadata_entry_exists_with(path, look_at_folder),
         hangar_fs::wsl_metadata_entry_exists_after_opt_in,
+    )
+}
+
+/// One look at a folder above the entries a scan asks about, kept for that scan only: the
+/// thousands of files of a store share a few folders.
+fn look_at_folder(folder: &Path) -> hangar_core::FileIdentity {
+    memoized_folder_fact(
+        folder,
+        |facts| facts.look.clone(),
+        |facts, look| facts.look = Some(look),
+        || hangar_fs::inspect_path_identity(folder),
     )
 }
 
@@ -10111,7 +10130,68 @@ pub fn registered_project_ids_for_path(
         .collect()
 }
 
-fn direct_local_path_identity(path: &Path) -> Option<(String, String)> {
+// The identities proved in one pass that compares many folders with the registered projects.
+// Each proof looks twice at every folder above the path, and the same few folders sit above
+// every conversation's folder, so without this a long history repeats them for every
+// conversation, project and folder level. `KeptIdentities::enter` installs it for one pass
+// on this thread and it is dropped when the pass ends: the next pass, and any check outside
+// one, reads the disk. It only ever answers "is this the same folder"; opening, reading or
+// changing a file proves its own path again.
+thread_local! {
+    static KEPT_IDENTITIES: std::cell::RefCell<Option<ProvedIdentities>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// By exact spelling: a `PathBuf` key takes `x` and `x\` for one path, and Windows gives a file
+/// an identity only without the separator.
+type ProvedIdentities = HashMap<std::ffi::OsString, Option<NativeIdentity>>;
+
+struct KeptIdentities {
+    previous: Option<ProvedIdentities>,
+}
+
+impl KeptIdentities {
+    fn enter() -> Self {
+        let previous = KEPT_IDENTITIES.with(|kept| kept.borrow_mut().replace(HashMap::new()));
+        Self { previous }
+    }
+}
+
+impl Drop for KeptIdentities {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        KEPT_IDENTITIES.with(|kept| *kept.borrow_mut() = previous);
+    }
+}
+
+/// Run `work`, a short pass over many [`registered_project_ids_for_path`] questions, proving
+/// each folder's identity at most once, on this thread, starting with none.
+pub fn with_identities_kept<T>(work: impl FnOnce() -> T) -> T {
+    let _kept = KeptIdentities::enter();
+    work()
+}
+
+fn direct_local_path_identity(path: &Path) -> Option<NativeIdentity> {
+    let known = KEPT_IDENTITIES.with(|kept| {
+        kept.borrow()
+            .as_ref()
+            .and_then(|identities| identities.get(path.as_os_str()).cloned())
+    });
+    if let Some(identity) = known {
+        return identity;
+    }
+    let identity = direct_local_path_identity_now(path);
+    KEPT_IDENTITIES.with(|kept| {
+        if let Some(identities) = kept.borrow_mut().as_mut() {
+            identities.insert(path.as_os_str().to_owned(), identity.clone());
+        }
+    });
+    identity
+}
+
+fn direct_local_path_identity_now(path: &Path) -> Option<NativeIdentity> {
+    #[cfg(test)]
+    tests::IDENTITIES_PROVED.with(|proved| proved.set(proved.get() + 1));
     // Identity comparison is also used by passive attribution/authorization.
     // It must never consume discovery's opted-in WSL exception: a comparison is
     // not a request to wake a distro, and generic UNC names must stay lexical.
@@ -10333,18 +10413,18 @@ pub fn discover_known_projects_until_cancelled(
 }
 
 // One discovery scan's memo of the folder facts that cost disk access: whether a
-// folder exists and which project markers it holds. Each probe re-proves every
-// ancestor folder (hangar-fs refuses links and junctions anywhere on the way), and
-// deciding whether a folder is a project takes many of them. Thousands of session
-// files point at the same few folders, so without the memo the same proofs repeat
-// per file and a long history can use up the scan's time budget. Metadata only:
-// file contents are still opened
-// through hangar-fs's own checks every time. `ScanFolderMemo::enter` installs it
-// for one scan and it is dropped when that scan ends, so a folder created or
-// removed later is seen by the next scan; nothing is shared between scans or
-// threads. Without it, every check runs exactly as before. A folder walk, which
-// reaches each folder once, runs with it put aside (`ScanFolderMemo::suspend`), and
-// the check right before a walk lists a folder never uses it.
+// folder exists, what one look at it said and which project markers it holds. Each
+// probe re-proves every ancestor folder (hangar-fs refuses links and junctions anywhere
+// on the way), and deciding whether a folder is a project takes many of them. Thousands
+// of session files point at the same few folders, so without the memo the same proofs
+// repeat per file and a long history can use up the scan's time budget. Metadata only:
+// file contents are still opened through hangar-fs's own checks every time.
+// `ScanFolderMemo::enter` installs it for one scan and it is dropped when that scan ends,
+// so a folder created or removed later is seen by the next scan; nothing is shared
+// between scans or threads. Without it, every check runs exactly as before. A folder
+// walk, which reaches each folder once, runs with it put aside
+// (`ScanFolderMemo::suspend`), and the check right before a walk lists a folder never
+// uses it.
 thread_local! {
     static SCAN_FOLDER_MEMO: std::cell::RefCell<Option<HashMap<String, FolderFacts>>> =
         const { std::cell::RefCell::new(None) };
@@ -10353,6 +10433,8 @@ thread_local! {
 #[derive(Debug, Default, Clone)]
 struct FolderFacts {
     directory_exists: Option<bool>,
+    /// What one look at the folder said (`look_at_folder`).
+    look: Option<hangar_core::FileIdentity>,
     /// A fixed folder's Windows identity, for the "too broad" comparison only.
     broad_identity: Option<Option<(String, String)>>,
     /// Whether a folder mentioned in a note can be linked (`is_session_project_link_path`).
@@ -10801,6 +10883,9 @@ mod tests {
         /// Runs a folder search on this thread without the quick scope check.
         pub(super) static QUICK_SCOPE_OFF: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// How many times this thread proved a path's Windows identity on disk.
+        pub(super) static IDENTITIES_PROVED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
     }
     use super::*;
     use tempfile::tempdir;
@@ -18160,14 +18245,22 @@ mod tests {
         );
         let remembered = scan_folder_memo_contents().0;
         assert!(remembered.is_empty(), "the walk remembered {remembered:?}");
+        // One look at each folder above the store is kept too, and nothing else outside it.
+        let above = root.ancestors().skip(1).map(display_path);
+        let above = above.collect::<BTreeSet<_>>();
+        let remembered = || {
+            let mut keys = scan_folder_memo_contents().0;
+            keys.retain(|key| !above.contains(key));
+            keys
+        };
         // The scan's memo is back after the walk, for the checks that repeat.
         assert!(discovery_metadata_directory_exists(&root));
-        assert_eq!(scan_folder_memo_contents().0.len(), 1);
+        assert_eq!(remembered().len(), 1);
 
         // A text store's walk may remember its folders, never its files.
         let files = bounded_metadata_files(&root, SOURCE_SCAN_DEPTH, 100);
         assert_eq!(files.len(), 15);
-        let remembered = scan_folder_memo_contents().0;
+        let remembered = remembered();
         assert!(
             remembered.iter().all(|key| !key.ends_with(".json")),
             "{remembered:?}"
@@ -18177,6 +18270,188 @@ mod tests {
             4,
             "the store and its three folders: {remembered:?}"
         );
+    }
+
+    /// One pass that keeps the identities it proves gives the same projects as asking the
+    /// disk every time (nested projects, folders that are gone, other spellings, a link),
+    /// and nothing it kept outlives it: the next question sees a folder that was replaced.
+    #[cfg(windows)]
+    #[test]
+    fn kept_identities_change_no_answer_and_end_with_their_pass() {
+        let dir = tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for folder in ["outer/nested/deep", "Sibling", "sibling-2/src", "plain"] {
+            fs::create_dir_all(at(folder)).unwrap();
+        }
+        fs::write(at("outer/notes.md"), "x").unwrap();
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(at("to-outer"))
+            .arg(at("outer"))
+            .output()
+            .unwrap();
+        assert!(linked.status.success(), "{linked:?}");
+        let roots = [
+            "outer",
+            "outer/nested",
+            "Sibling",
+            "sibling-2",
+            "gone",
+            "outer/notes.md",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| RegisteredRoot {
+            project_id: Some(index as i64 + 1),
+            path: at(name),
+        })
+        .collect::<Vec<_>>();
+        let asked = [
+            "outer",
+            "outer/nested",
+            "outer/nested/deep",
+            "outer/missing",
+            "outer/notes.md",
+            "OUTER/Nested",
+            "sibling",
+            "sibling-2/src",
+            "sibling-3",
+            "plain",
+            "gone/inside",
+            "to-outer/nested",
+            "OUTER/notes.md",
+            "OUTER/notes.md/",
+        ]
+        .map(at);
+        let ask = |path: &PathBuf| registered_project_ids_for_path(path, &roots);
+        let from_disk = asked.iter().map(ask).collect::<Vec<_>>();
+        assert_eq!(from_disk[2], [1, 2], "both projects around it");
+        assert_eq!(from_disk[5], [1, 2], "the same folder in another spelling");
+        assert_eq!(from_disk[9], Vec::<i64>::new());
+        assert_eq!(from_disk[10], [5], "gone, so by its text alone");
+        assert_eq!(from_disk[12], [1, 6], "a file, in another spelling");
+        assert_eq!(from_disk[13], Vec::<i64>::new(), "no file has this name");
+        let (kept, again) = with_identities_kept(|| {
+            (
+                asked.iter().map(ask).collect::<Vec<_>>(),
+                asked.iter().map(ask).collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(kept, from_disk);
+        assert_eq!(again, from_disk);
+
+        // A project's folder is replaced by another one of the same name.
+        let ask = |path: &PathBuf| registered_project_ids_for_path(path, &roots[2..3]);
+        let project = at("Sibling");
+        assert_eq!(with_identities_kept(|| ask(&project)), [3]);
+        fs::rename(&project, at("moved")).unwrap();
+        assert_eq!(
+            with_identities_kept(|| ask(&at("moved"))),
+            Vec::<i64>::new()
+        );
+        assert_eq!(ask(&at("moved")), Vec::<i64>::new());
+        KEPT_IDENTITIES.with(|kept| assert!(kept.borrow().is_none()));
+    }
+
+    /// More conversations about the same folders don't prove those folders again: only each
+    /// conversation's own file is new. Asked per conversation, project and folder level, a
+    /// long history took minutes.
+    #[test]
+    fn a_longer_history_proves_the_same_folders_once() {
+        let dir = tempdir_projectlike();
+        let roots = (0..12)
+            .map(|index| {
+                let path = dir.path().join(format!("project-{index}"));
+                fs::create_dir_all(path.join("src/deep")).unwrap();
+                fs::write(path.join("package.json"), "{}").unwrap();
+                RegisteredRoot {
+                    project_id: Some(index + 1),
+                    path,
+                }
+            })
+            .collect::<Vec<_>>();
+        let proved_for = |conversations: usize| {
+            let store = dir.path().join(format!("store-{conversations}"));
+            fs::create_dir_all(&store).unwrap();
+            for index in 0..conversations {
+                let cwd = roots[index % 2].path.join("src/deep");
+                let line = serde_json::json!({ "cwd": cwd.to_string_lossy() });
+                let name = format!(
+                    "rollout-2026-01-01T00-00-00-{index:08x}-0000-4000-8000-000000000000.jsonl"
+                );
+                fs::write(store.join(name), format!("{line}\n")).unwrap();
+            }
+            let before = IDENTITIES_PROVED.with(std::cell::Cell::get);
+            let report = discover_known_projects_with(
+                &roots,
+                DiscoveryOptions::default(),
+                true,
+                || {
+                    vec![DiscoverySource {
+                        kind: "codex_sessions".to_string(),
+                        label: "ChatGPT conversations".to_string(),
+                        path: store.clone(),
+                        detail: None,
+                        mode: SourceMode::TextMetadata,
+                    }]
+                },
+                |_| {},
+                &DiscoveryCancel::new(),
+            )
+            .unwrap();
+            assert_eq!(report.sessions.len(), conversations);
+            for session in &report.sessions {
+                assert_eq!(
+                    session.linked_registered_project_ids.len(),
+                    1,
+                    "{session:?}"
+                );
+            }
+            IDENTITIES_PROVED.with(std::cell::Cell::get) - before
+        };
+        let (short, long) = (proved_for(4), proved_for(24));
+        assert!(
+            long <= short + 20 * 2,
+            "20 more conversations proved {} more identities",
+            long - short
+        );
+    }
+
+    /// Inside a scan the folders above a file are looked at once, but the file itself every
+    /// time, and a folder swapped for a junction meanwhile gives no text: opening proves
+    /// every folder again. Outside a scan nothing is kept.
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_look_at_a_folder_never_opens_a_file_and_ends_with_the_scan() {
+        let dir = tempdir().unwrap();
+        let store = dir.path().join("store");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        for folder in [&store, &elsewhere] {
+            fs::write(folder.join("a.jsonl"), "{}").unwrap();
+        }
+        let file = store.join("a.jsonl");
+        {
+            let _scan = ScanFolderMemo::enter();
+            assert!(discovery_metadata_file_exists(&file));
+            let kept = scan_folder_memo_contents().0;
+            assert!(kept.contains(&display_path(&store)), "{kept:?}");
+            assert!(!kept.contains(&display_path(&file)), "{kept:?}");
+            fs::remove_file(&file).unwrap();
+            assert!(!discovery_metadata_file_exists(&file), "looked at now");
+            fs::remove_dir(&store).unwrap();
+            let linked = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&store)
+                .arg(&elsewhere)
+                .output()
+                .unwrap();
+            assert!(linked.status.success(), "{linked:?}");
+            assert!(discovery_open_file_no_recall(&file).is_err());
+            assert_eq!(read_text_prefix(&file, SOURCE_FILE_BYTES), None);
+        }
+        assert!(!discovery_metadata_file_exists(&file), "behind a junction");
     }
 
     /// A walk checks a folder again right before it lists it, never from the scan
@@ -20018,6 +20293,48 @@ mod tests {
             cursor_ide_chat_title(&db, composer).as_deref(),
             Some("Fix the parser")
         );
+    }
+
+    /// A conversation over the size limit keeps its newest messages, in order, as the note
+    /// above them says; the whole conversation has them all.
+    #[test]
+    fn a_long_cursor_transcript_keeps_the_newest_messages() {
+        let dir = tempdir_projectlike();
+        let db = dir.path().join("state.vscdb");
+        let composer = "eeeeeeee-5555-4555-8555-555555555555";
+        write_cursor_composer_with_bubbles(
+            &db,
+            composer,
+            None,
+            &[
+                (
+                    "b1",
+                    1,
+                    cursor_text_bubble(1, &format!("oldest {}", "a".repeat(400))),
+                ),
+                (
+                    "b2",
+                    2,
+                    cursor_text_bubble(2, &format!("middle {}", "b".repeat(400))),
+                ),
+                (
+                    "b3",
+                    1,
+                    cursor_text_bubble(1, &format!("newest {}", "c".repeat(400))),
+                ),
+            ],
+        );
+        let window = |full| match cursor_ide_chat_transcript_window(&db, composer, 1_000, full) {
+            CursorChatTranscript::Rendered { text, truncated } => (text, truncated),
+            other => panic!("transcript should render: {other:?}"),
+        };
+        let (text, truncated) = window(false);
+        assert!(truncated);
+        assert!(!text.contains("oldest"));
+        assert!(text.find("middle").unwrap() < text.find("newest").unwrap());
+        let (text, truncated) = window(true);
+        assert!(!truncated);
+        assert!(text.find("oldest").unwrap() < text.find("newest").unwrap());
     }
 
     #[test]

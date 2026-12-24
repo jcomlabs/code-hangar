@@ -13,3 +13,6 @@ agent_automation = []
 [dependencies]
 hangar-core = { path = "../hangar-core" }
 rusqlite.workspace = true
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }

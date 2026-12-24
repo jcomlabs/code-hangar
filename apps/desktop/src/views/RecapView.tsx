@@ -17,6 +17,8 @@ export type RecapDetailLayer = ComponentType<{
   sessionPaths: string[];
   sourceMode: RecapAiSourceMode;
   changeSet: SessionChangeSet;
+  /** These changes are being read again: explaining them waits for the new ones. */
+  checkingAgain?: boolean;
   /** Explain these changes with AI starts closed; once the person opens it, it stays
    * open while they stay on this project's What changed, across sources and scopes. */
   aiPanelOpen?: boolean;
@@ -176,6 +178,22 @@ export function recapSessionsKey(sessions: ReadonlyArray<Pick<SessionDiscoveryCa
 export function recapWaitsForReviewMark(scope: "since" | "all", reviewMarkLoaded: boolean) {
   return scope === "since" && !reviewMarkLoaded;
 }
+
+/**
+ * The choice that the changes on screen answer. While it stays the same, a new reading is only
+ * about conversations that grew or came in, so what is shown stays until that reading ends.
+ */
+export function recapChoiceKey(choice: { scope: "since" | "all"; selectedKey: string; reviewedAt?: string; retry: number }) {
+  // Everything found doesn't wait for the review mark, so there the mark can arrive later.
+  const from = choice.scope === "since" ? choice.reviewedAt ?? "" : "";
+  return [choice.scope, choice.selectedKey, from, choice.retry].join("|");
+}
+
+/** Shown above changes that stay on screen while they are read again. */
+export const RECAP_CHECKING_AGAIN = {
+  title: "Reading these changes again…",
+  note: "The AI conversations of this project changed. What you see below is from before that, and Mark as reviewed waits until this is done."
+} as const;
 
 const RECAP_SESSION_PAGE_SIZE = 30;
 
@@ -372,23 +390,25 @@ const ProjectRecap = memo(function ProjectRecap({ projectId, sessions, onOpenSes
   useEffect(() => {
     let current = true;
     setCheckpointLoaded(false);
-    void Promise.all([
-      api.projectReviewCheckpoint(projectId),
-      api.projectReviewLedger(projectId, 100).catch(() => null)
-    ])
-      .then(([nextCheckpoint, nextLedger]) => {
-        if (!current) return;
-        setCheckpoint((savedWhileLoading) => savedWhileLoading ?? nextCheckpoint);
-        setLedger(nextLedger ?? []);
-        setLedgerWarning(nextLedger === null
-          ? "Some reviews saved earlier couldn’t be verified, so they’re hidden. Git and your AI conversations are shown as usual."
-          : null);
+    void api.projectReviewCheckpoint(projectId)
+      .then((nextCheckpoint) => {
+        if (current) setCheckpoint((savedWhileLoading) => savedWhileLoading ?? nextCheckpoint);
       })
       .catch((reason: unknown) => {
         if (current) setError(String(reason));
       })
       .finally(() => {
         if (current) setCheckpointLoaded(true);
+      });
+    // Asked for on their own: the saved reviews can take many megabytes and only fill the list
+    // beside the changes, so the changes don't wait for them.
+    void api.projectReviewLedger(projectId, 100).catch(() => null)
+      .then((nextLedger) => {
+        if (!current) return;
+        setLedger(nextLedger ?? []);
+        setLedgerWarning(nextLedger === null
+          ? "Some reviews saved earlier couldn’t be verified, so they’re hidden. Git and your AI conversations are shown as usual."
+          : null);
       });
     return () => { current = false; };
   }, [projectId]);
@@ -435,8 +455,10 @@ const ProjectRecap = memo(function ProjectRecap({ projectId, sessions, onOpenSes
   const scopedSessionsKey = useMemo(() => recapSessionsKey(scopedSessions), [scopedSessions]);
   const selectedSessionKey = selectedSession ? recapSessionsKey([selectedSession]) : null;
   const selectedLedgerId = selectedLedger?.id ?? null;
-  const recapInputs = useRef({ scopedSessions, selectedSession, selectedLedger });
-  recapInputs.current = { scopedSessions, selectedSession, selectedLedger };
+  const choice = recapChoiceKey({ scope, selectedKey, reviewedAt: checkpoint?.reviewedAt, retry });
+  const recapInputs = useRef({ scopedSessions, selectedSession, selectedLedger, choice });
+  recapInputs.current = { scopedSessions, selectedSession, selectedLedger, choice };
+  const shownChoice = useRef<string | null>(null);
   const waitingForCheckpoint = recapWaitsForReviewMark(scope, checkpointLoaded);
 
   useEffect(() => {
@@ -444,11 +466,11 @@ const ProjectRecap = memo(function ProjectRecap({ projectId, sessions, onOpenSes
       setLoading(true);
       return;
     }
-    const { scopedSessions, selectedSession, selectedLedger } = recapInputs.current;
+    const { scopedSessions, selectedSession, selectedLedger, choice } = recapInputs.current;
     let current = true;
     setLoading(true);
     setError(null);
-    setChangeSet(null);
+    if (shownChoice.current !== choice) setChangeSet(null);
     const request = selectedKey === "combined"
       ? api.projectRecap(projectId, scopedSessions.map((session) => session.path))
       : selectedKey === "git"
@@ -460,10 +482,14 @@ const ProjectRecap = memo(function ProjectRecap({ projectId, sessions, onOpenSes
             : api.projectRecap(projectId, scopedSessions.map((session) => session.path));
     void request
       .then((result) => {
-        if (current) setChangeSet(result);
+        if (!current) return;
+        shownChoice.current = choice;
+        setChangeSet(result);
       })
       .catch((reason: unknown) => {
-        if (current) setError(String(reason));
+        if (!current) return;
+        setChangeSet(null);
+        setError(String(reason));
       })
       .finally(() => {
         if (current) setLoading(false);
@@ -523,6 +549,8 @@ const ProjectRecap = memo(function ProjectRecap({ projectId, sessions, onOpenSes
     : selectedKey === "git" ? "Project files, checked with Git"
       : selectedSession ? `AI conversation from ${sourceLabel(selectedSession)}` : "Saved from an earlier review";
   const nextItemNewCount = nextItem ? nextItem.unreviewedCount + nextItem.unknownTimestampCount : 0;
+  const nothingToShowYet = loading && !changeSet;
+  const checkingAgain = loading && changeSet !== null;
 
   return (
     <div className="project-home recap-home">
@@ -546,7 +574,7 @@ const ProjectRecap = memo(function ProjectRecap({ projectId, sessions, onOpenSes
             <button type="button" className="secondary-button compact" disabled={exportingReceipt} onClick={() => void exportReviewReceipt()} data-help="Save an HTML file with counts only, to share. It leaves out the project name, paths, file names, prompts, conversations and code.">
               <Download size={14} /> {exportingReceipt ? "Saving…" : "Save a summary to share"}
             </button>
-            <button type="button" className="secondary-button compact" disabled={markingReviewed} onClick={() => void markReviewed("header")} data-help="Remember that you’ve looked at these changes, so next time “New since you last reviewed” starts here. It doesn’t approve code or change files.">
+            <button type="button" className="secondary-button compact" disabled={markingReviewed || checkingAgain} onClick={() => void markReviewed("header")} data-help="Remember that you’ve looked at these changes, so next time “New since you last reviewed” starts here. It doesn’t approve code or change files.">
               <CheckCircle2 size={14} /> {markingReviewed ? "Saving…" : "Mark as reviewed"}
             </button>
             {reviewedPulse?.where === "header" ? <SuccessPulse key={reviewedPulse.nonce} label="Reviewed" /> : null}
@@ -632,7 +660,16 @@ const ProjectRecap = memo(function ProjectRecap({ projectId, sessions, onOpenSes
               </button> : null}
             </div>
           </header>
-          {loading ? (
+          {checkingAgain ? (
+            <div className="recap-coverage" role="status">
+              <RefreshCcw className="spin" size={17} />
+              <div>
+                <strong>{RECAP_CHECKING_AGAIN.title}</strong>
+                <span>{RECAP_CHECKING_AGAIN.note}</span>
+              </div>
+            </div>
+          ) : null}
+          {nothingToShowYet ? (
             <div className="recap-state">
               <RefreshCcw className="spin" size={20} />
               <strong>Loading the changes…</strong>
@@ -655,14 +692,15 @@ const ProjectRecap = memo(function ProjectRecap({ projectId, sessions, onOpenSes
                     sessionPaths={detailSessionPaths}
                     sourceMode={detailSourceMode}
                     changeSet={changeSet}
+                    checkingAgain={checkingAgain}
                     aiPanelOpen={aiPanelOpen}
                     onAiPanelOpenChange={setAiPanelOpen}
                   />
                 </Suspense>
               : <RecapChangeSet changeSet={changeSet} savedReview={Boolean(selectedLedger)} />
           ) : null}
-          {loading ? null : <ScanSeenChanges projectId={projectId} />}
-          {loading ? null : (
+          {nothingToShowYet ? null : <ScanSeenChanges projectId={projectId} shownWith={changeSet} />}
+          {nothingToShowYet ? null : (
             <footer className="recap-review-footer" aria-label="After reading">
               <div>
                 <strong>{markedThisVisit ? "Marked as reviewed" : "Done reading?"}{reviewedPulse?.where === "footer" ? <SuccessPulse key={reviewedPulse.nonce} label="Reviewed" /> : null}</strong>
@@ -672,7 +710,7 @@ const ProjectRecap = memo(function ProjectRecap({ projectId, sessions, onOpenSes
                 {reviewError?.where === "footer" ? <small className="recap-review-error" role="alert">{markReviewedErrorText(reviewError.message)}</small> : null}
               </div>
               {!markedThisVisit ? (
-                <button type="button" className="action-button compact" disabled={markingReviewed} onClick={() => void markReviewed("footer")} data-help="Remember that you’ve looked at these changes, so next time “New since you last reviewed” starts here. It doesn’t approve code or change files.">
+                <button type="button" className="action-button compact" disabled={markingReviewed || checkingAgain} onClick={() => void markReviewed("footer")} data-help="Remember that you’ve looked at these changes, so next time “New since you last reviewed” starts here. It doesn’t approve code or change files.">
                   <CheckCircle2 size={14} /> {markingReviewed ? "Saving…" : "Mark as reviewed"}
                 </button>
               ) : null}
@@ -721,12 +759,12 @@ function scanSeenKindLabel(kind: string) {
  * So they are shown, counted and named as unexplained, in their own block, after
  * the explained ones and visibly apart from them.
  */
-function ScanSeenChanges({ projectId }: { projectId: number }) {
+function ScanSeenChanges({ projectId, shownWith }: { projectId: number; shownWith: SessionChangeSet | null }) {
   const [events, setEvents] = useState<FileChangeEvent[] | null>(null);
 
+  // Asked again with each new answer above it, and what was seen before stays until then.
   useEffect(() => {
     let live = true;
-    setEvents(null);
     void api.recentFileChanges(projectId, 60).then(
       (rows) => {
         if (live) setEvents(rows);
@@ -740,7 +778,7 @@ function ScanSeenChanges({ projectId }: { projectId: number }) {
     return () => {
       live = false;
     };
-  }, [projectId]);
+  }, [projectId, shownWith]);
 
   const counts = useMemo(() => {
     const totals = { created: 0, modified: 0, removed: 0, other: 0 };

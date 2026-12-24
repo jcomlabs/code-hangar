@@ -6,7 +6,7 @@ import { api } from "../api";
 import { ConceptHelp } from "../BeginnerHelp";
 import { conversationSourceLabel, displayAppText, sourceAppMetas } from "../app-meta";
 import { markdownToPlainText } from "../markdown";
-import { DOCUMENT_SEARCH_MAX_RESULTS, documentSearchQueryError, projectPickerInputStatus, projectPickerOptionValue, type DocumentSearchLevel, type DocumentSearchScope, type ProjectPickerResolution } from "../documentSearch";
+import { DOCUMENT_SEARCH_MAX_RESULTS, codeFilesNotReadNote, documentSearchQueryError, projectPickerInputStatus, projectPickerOptionValue, type DocumentSearchLevel, type DocumentSearchScope, type ProjectPickerResolution } from "../documentSearch";
 import { formatScanBytes } from "../scanProgress";
 import { candidateHasLinkedSession, discoveryBlocksAdd, isTechnicalDiscoveryCandidate, shouldShowProjectCandidate } from "../discoveryCandidates";
 import { discoverySourceStatus, limitedPlacesNote } from "../discoveryPlacesNote";
@@ -1190,6 +1190,9 @@ export function DiscoverSearchView({
   const deepHits = documentHits.filter((hit) => hit.kind === "conversation" || hit.kind === "file" || hit.kind === "database").length;
   const docHits = documentHits.length - codeHits - deepHits;
   const stillReading = codeSearching || deepSearching;
+  const codeNotRead = codeFilesNotReadNote({
+    truncated: codeSearchTruncated && !codeSearching, shown: documentHits.length, limit: documentLimit, level: searchLevel, oneProject: documentScope !== "all", folder: documentPathFilter
+  });
   useEffect(() => {
     if (advancedFilterCount > 0) setAdvancedFiltersOpen(true);
   }, [advancedFilterCount]);
@@ -1347,7 +1350,7 @@ export function DiscoverSearchView({
           {stopCodeSearch ? <button type="button" className="secondary-button compact" onClick={stopCodeSearch} data-help="Stop reading code files. The docs already found stay.">Stop</button> : null}
         </p>
       ) : null}
-      {showDocumentResults && !documentSearching && codeSearchNote ? <p className="warning-inline" role="status">{codeSearchNote}</p> : null}
+      {showDocumentResults && !documentSearching && (codeSearchNote ?? codeNotRead) ? <p className="warning-inline" role="status">{codeSearchNote ?? codeNotRead}</p> : null}
       {showDocumentResults && !documentSearching && deepSearching ? (
         <div className="search-progress-row deep-search-progress" role="status">
           <Loader2 className="spin" size={15} />
@@ -1370,8 +1373,8 @@ export function DiscoverSearchView({
         {showDocumentResults && !documentSearching && !stillReading && documentHits.length === 0 ? (
           <div className="empty-action-panel">
             <div className="empty-action-copy">
-              <strong>{searchLevel === "docs" && markdownOnly ? "No Markdown files contain these words." : NOTHING_FOUND[searchLevel]}</strong>
-              <span>{searchLevel === "docs" && markdownOnly ? "Only Markdown files (.md) are searched." : SEARCHED[searchLevel]} Private or protected files, and files not scanned yet, aren't searched. Try a different scope, or other words.</span>
+              <strong>{codeNotRead ? "Nothing found in the files that were read." : searchLevel === "docs" && markdownOnly ? "No Markdown files contain these words." : NOTHING_FOUND[searchLevel]}</strong>
+              <span>{codeNotRead ? null : searchLevel === "docs" && markdownOnly ? "Only Markdown files (.md) are searched." : SEARCHED[searchLevel]} Private or protected files, and files not scanned yet, aren't searched. Try a different scope, or other words.</span>
               {searchLevel === "docs" && hasCjkText(documentQuery) ? <span>{CJK_DOCS_NOTE}</span> : null}
             </div>
             <div className="empty-action-buttons">

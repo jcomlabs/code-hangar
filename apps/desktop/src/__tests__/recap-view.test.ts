@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fixtureApi } from "../fixtures";
 import type { SessionDiscoveryCandidate } from "../types";
 import { parseRecapAiSections } from "../views/RecapAiLayer";
-import { markReviewedErrorText, nextRecapFileLimit, nextReviewInboxItem, recapLoadErrorTitle, recapReviewedFooterText, recapSessionsKey, recapWaitsForReviewMark, RecapChangeSet, RecapView, reviewCheckpointSavedMessage } from "../views/RecapView";
+import { markReviewedErrorText, nextRecapFileLimit, nextReviewInboxItem, recapLoadErrorTitle, recapReviewedFooterText, recapSessionsKey, recapWaitsForReviewMark, RECAP_CHECKING_AGAIN, RecapChangeSet, recapChoiceKey, RecapView, reviewCheckpointSavedMessage } from "../views/RecapView";
 import { pendingRecapConversation, recapConversationKey, requestRecapConversation } from "../projectFlow";
 import { projectViewLabel, projectViewPrefersWideCanvas } from "../workspaceRoute";
 
@@ -113,6 +113,50 @@ describe("project recap", () => {
 
     expect(message).toContain("Marked as reviewed");
     expect(message).toContain("“New since you last reviewed” starts after this point");
+  });
+
+  it("asks for the changes as soon as the review mark is known, without waiting for the saved reviews", () => {
+    const asked = recapSource.slice(recapSource.indexOf("setCheckpointLoaded(false);"), recapSource.indexOf("// A mark can finish after Next"));
+    expect(asked).toContain("void api.projectReviewCheckpoint(projectId)");
+    expect(asked).toContain("void api.projectReviewLedger(projectId, 100).catch(() => null)");
+    expect(asked).not.toContain("Promise.all");
+    // Only the mark's own request ends the wait.
+    expect(asked.indexOf("setCheckpointLoaded(true)")).toBeLessThan(asked.indexOf("api.projectReviewLedger"));
+    expect(asked.split("setCheckpointLoaded(true)")).toHaveLength(2);
+  });
+
+  it("keeps what is shown only while the same choice is read again", () => {
+    const shown = { scope: "since", selectedKey: "combined", reviewedAt: "2026-09-01T00:00:00Z", retry: 0 } as const;
+    expect(recapChoiceKey({ ...shown })).toBe(recapChoiceKey(shown));
+    for (const other of [
+      { ...shown, scope: "all" as const },
+      { ...shown, selectedKey: "git" },
+      { ...shown, selectedKey: "session:codex:fixture://a.jsonl" },
+      { ...shown, reviewedAt: "2026-09-02T00:00:00Z" },
+      { ...shown, reviewedAt: undefined },
+      { ...shown, retry: 1 }
+    ]) {
+      expect(recapChoiceKey(other)).not.toBe(recapChoiceKey(shown));
+    }
+    // Everything found is asked for before the mark is read: the mark arriving is no other choice.
+    const everything = { scope: "all", selectedKey: "combined", retry: 0 } as const;
+    expect(recapChoiceKey({ ...everything, reviewedAt: "2026-09-01T00:00:00Z" })).toBe(recapChoiceKey(everything));
+    expect(recapSource).toContain("if (shownChoice.current !== choice) setChangeSet(null);");
+  });
+
+  it("says that shown changes are being read again, and holds back what needs the new ones", () => {
+    expect(RECAP_CHECKING_AGAIN.title).toBe("Reading these changes again…");
+    expect(RECAP_CHECKING_AGAIN.note).toContain("from before that");
+    expect(RECAP_CHECKING_AGAIN.note).toContain("Mark as reviewed waits");
+    expect(recapSource).toContain("const checkingAgain = loading && changeSet !== null;");
+    // Both Mark as reviewed buttons, and Explain these changes with AI: no preview, nothing to send.
+    expect(recapSource.split("disabled={markingReviewed || checkingAgain}")).toHaveLength(3);
+    expect(recapSource).not.toContain("disabled={markingReviewed}");
+    expect(recapSource).toContain("checkingAgain={checkingAgain}");
+    expect(recapAiSource).toContain("if (!open || checkingAgain) return");
+    // What the scans saw is asked again with the new answer, as it was when the page went blank.
+    expect(recapSource).toContain("<ScanSeenChanges projectId={projectId} shownWith={changeSet} />");
+    expect(recapSource).toContain("}, [projectId, shownWith]);");
   });
 
   it("names the error after what was being loaded instead of always blaming a session", () => {

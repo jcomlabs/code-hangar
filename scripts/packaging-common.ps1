@@ -209,6 +209,28 @@ function Resolve-CodeHangarReleaseExecutable {
   return $path
 }
 
+function Resolve-CodeHangarNasm {
+  param(
+    [Parameter(Mandatory = $true)][string]$PerlPath,
+    [Parameter(Mandatory = $true)][string]$RepoRoot
+  )
+
+  # Strawberry Perl carries the assembler OpenSSL needs. Without it OpenSSL is built, with no
+  # warning, without the processor's own AES and SHA instructions, and every read of the
+  # encrypted list takes two to three times as long.
+  $perlRoot = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($PerlPath)))
+  $nasm = [System.IO.Path]::GetFullPath((Join-Path $perlRoot '..\c\bin\nasm.exe'))
+  Assert-FixedLocalPathChain -Path $nasm -Label 'The NASM assembler beside the native Perl' -RequireExisting
+  $item = Get-Item -LiteralPath $nasm -Force
+  if ($item.PSIsContainer -or (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or $item.Length -le 0) {
+    throw 'The NASM assembler must be a regular non-empty file beside the native Perl.'
+  }
+  if (Test-CodeHangarPathInside -Parent $RepoRoot -Child $nasm) {
+    throw 'The NASM assembler resolves inside the packaging source tree.'
+  }
+  return $nasm
+}
+
 function Resolve-CodeHangarNpmCli {
   param(
     [Parameter(Mandatory = $true)][string]$NodePath,
@@ -543,6 +565,7 @@ function Get-CodeHangarReleaseToolchain {
     NpmCli = $npmCli
     Git = $git
     Perl = $perl
+    Nasm = Resolve-CodeHangarNasm -PerlPath $perl -RepoRoot $root
     CargoHome = $cargoHome
     SourceCargoHome = $sourceCargoHome
     RustupHome = $rustupHome
@@ -696,6 +719,22 @@ function Assert-CodeHangarNoBuilderName {
     }
     if (Test-CodeHangarAccountFolder -Text $text) {
       throw "$Label contains a Windows account name (a folder under Users): $([System.IO.Path]::GetFileName($path))"
+    }
+  }
+}
+
+function Assert-CodeHangarProcessorEncryption {
+  param(
+    [Parameter(Mandatory = $true)][string[]]$Paths,
+    [Parameter(Mandatory = $true)][string]$Label
+  )
+
+  # A program built without the assembler works the same, only two to three times slower, so
+  # nothing else would notice. This is OpenSSL's own name for that code, kept in the program.
+  foreach ($path in $Paths) {
+    $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($path))
+    if (-not $text.Contains('AES for Intel AES-NI', [System.StringComparison]::Ordinal)) {
+      throw "$Label was built without the processor's AES instructions: $([System.IO.Path]::GetFileName($path))"
     }
   }
 }
@@ -2225,6 +2264,7 @@ function Open-CodeHangarReleaseToolchainCustody {
   $git = Resolve-CodeHangarGitExecutable -RepoRoot $root
   $pwsh = Resolve-CodeHangarReleaseExecutable -Name 'pwsh' -RepoRoot $root -RequireAuthenticode
   $perl = Resolve-CodeHangarReleaseExecutable -Name 'perl' -RepoRoot $root
+  $nasm = Resolve-CodeHangarNasm -PerlPath $perl -RepoRoot $root
   $exactFiles = $null
   $runtimeClosure = $null
   try {
@@ -2238,7 +2278,8 @@ function Open-CodeHangarReleaseToolchainCustody {
         [pscustomobject]@{ Name = 'npm_cli'; Path = $npmCli; Label = 'The npm release CLI' },
         [pscustomobject]@{ Name = 'git'; Path = $git; Label = 'The Git release executable' },
         [pscustomobject]@{ Name = 'pwsh'; Path = $pwsh; Label = 'The PowerShell release executable' },
-        [pscustomobject]@{ Name = 'perl'; Path = $perl; Label = 'The native Perl build executable' }
+        [pscustomobject]@{ Name = 'perl'; Path = $perl; Label = 'The native Perl build executable' },
+        [pscustomobject]@{ Name = 'nasm'; Path = $nasm; Label = 'The NASM assembler' }
       )
     $runtimeClosure = Open-CodeHangarToolRuntimeClosureCustody `
       -NpmCliPath $npmCli `
@@ -2286,6 +2327,7 @@ function Assert-CodeHangarReleaseToolchainCustodyState {
     git = [pscustomobject]@{ Path = [string]$Toolchain.Git; Sha256 = [string]$Toolchain.Evidence.git_sha256 }
     pwsh = [pscustomobject]@{ Path = [string]$Custody.Pwsh; Sha256 = (Get-FileHash -LiteralPath $Custody.Pwsh -Algorithm SHA256).Hash.ToLowerInvariant() }
     perl = [pscustomobject]@{ Path = [string]$Toolchain.Perl; Sha256 = (Get-FileHash -LiteralPath $Toolchain.Perl -Algorithm SHA256).Hash.ToLowerInvariant() }
+    nasm = [pscustomobject]@{ Path = [string]$Toolchain.Nasm; Sha256 = (Get-FileHash -LiteralPath $Toolchain.Nasm -Algorithm SHA256).Hash.ToLowerInvariant() }
   }
   foreach ($entry in @($Custody.ExactFiles.Entries)) {
     $current = $expected[[string]$entry.Name]
@@ -3081,7 +3123,9 @@ function New-CodeHangarBoundBuildEnvironment {
       ([System.IO.Path]::GetDirectoryName([string]$Toolchain.Perl)),
       (Join-Path $systemRoot 'System32'),
       $systemRoot,
-      (Join-Path $systemRoot 'System32\WindowsPowerShell\v1.0')
+      (Join-Path $systemRoot 'System32\WindowsPowerShell\v1.0'),
+      # Last, so nothing else in that folder (a C compiler, a linker) can win a name.
+      ([System.IO.Path]::GetDirectoryName([string]$Toolchain.Nasm))
     )) {
     if ([string]::IsNullOrWhiteSpace([string]$candidate)) { continue }
     $full = [System.IO.Path]::GetFullPath([string]$candidate).TrimEnd([System.IO.Path]::DirectorySeparatorChar)
@@ -3152,6 +3196,8 @@ function New-CodeHangarBoundBuildEnvironment {
       WindowsSDKVersion = ([string]$NativeSelection.SdkVersion + '\')
       UniversalCRTSdkDir = ([System.IO.Path]::GetFullPath($NativeSelection.SdkRoot) + '\')
       UCRTVersion = [string]$NativeSelection.SdkVersion
+      # OpenSSL's build then fails without the assembler instead of leaving it out.
+      OPENSSL_RUST_USE_NASM = '1'
       PATH = $pathEntries -join [System.IO.Path]::PathSeparator
     }).GetEnumerator()) {
     $environment[[string]$pair.Key] = [string]$pair.Value
@@ -7815,6 +7861,8 @@ function Invoke-CodeHangarPrepareSigning {
   $shippedPrograms = @($parentCopy, $helperCopy, $verifierCopy, $mcpCopy, $cliCopy | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Path })
   $shippedInterface = @(Get-ChildItem -LiteralPath $frontendSnapshot.Directory -Recurse -File -Force | ForEach-Object { $_.FullName })
   Assert-CodeHangarNoBuilderName -Paths ($shippedPrograms + $shippedInterface) -Label "The prepared $Edition edition"
+  $encryptingPrograms = @($parentCopy, $helperCopy, $mcpCopy | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_.Path })
+  Assert-CodeHangarProcessorEncryption -Paths $encryptingPrograms -Label "The prepared $Edition edition"
   $version = [string]((Get-Content -LiteralPath (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json).version)
   $triple = Get-CodeHangarHostTargetTriple -RustcPath $BuildInputCustody.RustSelection.Rustc
   [void](Assert-CodeHangarReleaseSourceSnapshotState -Snapshot $SourceSnapshot -Label 'PrepareSigning isolated source, after the build')
@@ -8343,7 +8391,7 @@ function Invoke-CodeHangarReleasePackaging {
     'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER', 'CC', 'CXX', 'AR',
     'CC_X86_64_PC_WINDOWS_MSVC', 'CXX_X86_64_PC_WINDOWS_MSVC', 'AR_X86_64_PC_WINDOWS_MSVC',
     'RC', 'INCLUDE', 'LIB', 'LIBPATH', 'VCINSTALLDIR', 'VCToolsInstallDir',
-    'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion',
+    'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion', 'OPENSSL_RUST_USE_NASM',
     'PATH', 'SystemRoot', 'WINDIR', 'SystemDrive', 'ProgramData',
     'TEMP', 'TMP', 'COMSPEC', 'PATHEXT', 'LOCALAPPDATA',
     'npm_config_offline', 'npm_config_audit', 'npm_config_fund', 'npm_config_userconfig',
@@ -8903,6 +8951,28 @@ function Invoke-PackagingCommonSelfTest {
       throw 'The release no longer checks its programs for the builder name before the signing receipt.'
     }
 
+    $encryptionFixture = Join-Path $tempRoot 'processor-encryption.bin'
+    [System.IO.File]::WriteAllText($encryptionFixture, "x`0AES for Intel AES-NI, CRYPTOGAMS`0x")
+    Assert-CodeHangarProcessorEncryption -Paths @($encryptionFixture) -Label 'The self-test program'
+    [System.IO.File]::WriteAllText($encryptionFixture, "x`0AES in plain C`0x")
+    $slowEncryptionRejected = $false
+    try { Assert-CodeHangarProcessorEncryption -Paths @($encryptionFixture) -Label 'The self-test program' } catch {
+      if ($_.Exception.Message -match "without the processor's AES instructions") { $slowEncryptionRejected = $true } else { throw }
+    }
+    if (-not $slowEncryptionRejected) { throw 'The release accepted a program without the processor AES code.' }
+    $encryptionCheckIndex = $prepareFunctionText.IndexOf('Assert-CodeHangarProcessorEncryption', [StringComparison]::Ordinal)
+    if ($encryptionCheckIndex -lt 0 -or
+        $encryptionCheckIndex -gt $prepareFunctionText.IndexOf('Write-CodeHangarSigningReceipt', [StringComparison]::Ordinal)) {
+      throw 'The release no longer checks its programs for the processor AES code before the signing receipt.'
+    }
+    $missingAssemblerRejected = $false
+    try {
+      [void](Resolve-CodeHangarNasm -PerlPath (Join-Path $tempRoot 'no-assembler\perl\bin\perl.exe') -RepoRoot $tempRoot)
+    } catch {
+      if ($_.Exception.Message -match '^The NASM assembler') { $missingAssemblerRejected = $true } else { throw }
+    }
+    if (-not $missingAssemblerRejected) { throw 'A Perl without the NASM assembler beside it was accepted.' }
+
     $cargoProfileRejected = $false
     try {
       Assert-PackagingEnvironmentOverrides -Environment @{ CARGO_PROFILE_RELEASE_LTO = "off" }
@@ -9034,6 +9104,7 @@ function Invoke-PackagingCommonSelfTest {
       Node = Join-Path $boundToolDirectory 'node.exe'
       Git = Join-Path $boundToolDirectory 'git.exe'
       Perl = Resolve-CodeHangarReleaseExecutable -Name 'perl' -RepoRoot $tempRoot
+      Nasm = Resolve-CodeHangarNasm -PerlPath (Resolve-CodeHangarReleaseExecutable -Name 'perl' -RepoRoot $tempRoot) -RepoRoot $tempRoot
       RustupHome = Join-Path $boundEnvironmentRoot 'rustup-home'
     }
     $boundRustFixture = [pscustomobject]@{
@@ -9077,6 +9148,11 @@ function Invoke-PackagingCommonSelfTest {
             $_.Equals($boundPwshDirectory, [System.StringComparison]::OrdinalIgnoreCase)
           }).Count -ne 1) {
       throw 'The bound build PATH did not place the exact PowerShell custody directory first and exactly once.'
+    }
+    if (-not $boundPathEntries[-1].Equals(
+          [System.IO.Path]::GetDirectoryName($boundToolchainFixture.Nasm), [System.StringComparison]::OrdinalIgnoreCase
+        ) -or [string]$boundEnvironmentFixture['OPENSSL_RUST_USE_NASM'] -cne '1') {
+      throw 'The bound build environment no longer requires the NASM assembler, with its folder last on PATH.'
     }
     $priorBoundPath = $env:PATH
     try {

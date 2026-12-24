@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hangar_core::{DocumentHit, DocumentSearchResult};
+use hangar_db::CodeSearchCandidate;
 
+use crate::project_review::map_in_order;
 use crate::AppState;
 
 /// Files larger than this are skipped, as for the text index.
@@ -18,6 +20,10 @@ const MAX_CODE_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_CODE_FILES: usize = 50_000;
 /// A search stops after this long and says it may have missed files.
 const CODE_SEARCH_BUDGET: Duration = Duration::from_secs(60);
+/// Opening a file costs far more than reading it on Windows, so this many are read side by
+/// side, in batches: the results keep their order, and a search that has enough stops soon.
+const FILE_READERS: usize = 8;
+const BATCH_FILES: usize = 256;
 const MAX_CODE_RESULTS: usize = 200;
 const SNIPPET_CHARS: usize = 160;
 
@@ -101,6 +107,69 @@ fn match_snippet(body: &str, terms: &[String]) -> Option<String> {
     Some(format!("Line {}: {text}", index + 1))
 }
 
+/// The line to show for `candidate`, or `None` when it may not be read or doesn't match.
+fn snippet_for(candidate: &CodeSearchCandidate, terms: &[String]) -> Option<String> {
+    if !hangar_protect::should_search_code(&candidate.path)
+        || hangar_protect::is_sensitive_path(&candidate.absolute_path)
+        || hangar_protect::is_strong_protected_path(&candidate.absolute_path)
+        || candidate
+            .size
+            .is_some_and(|size| size < 0 || size as u64 > MAX_CODE_FILE_BYTES)
+    {
+        return None;
+    }
+    let body = hangar_fs::read_local_text_no_recall(
+        Path::new(&candidate.absolute_path),
+        MAX_CODE_FILE_BYTES,
+    )
+    .ok()?;
+    match_snippet(&body, terms)
+}
+
+/// The first `limit` of `candidates` that match, in their order, and whether files that may
+/// match were left out. An error after a Stop.
+fn read_candidates(
+    candidates: &[CodeSearchCandidate],
+    terms: &[String],
+    limit: usize,
+    stopped: impl Fn() -> bool + Sync,
+    out_of_time: impl Fn() -> bool + Sync,
+) -> Result<(Vec<DocumentHit>, bool), String> {
+    let mut hits = Vec::new();
+    for batch in candidates.chunks(BATCH_FILES) {
+        let answers = map_in_order(batch, FILE_READERS, |candidate| {
+            (!stopped() && !out_of_time()).then(|| snippet_for(candidate, terms))
+        });
+        if stopped() {
+            return Err("operation cancelled: You stopped the code search.".to_string());
+        }
+        let mut unread = false;
+        for (candidate, answer) in batch.iter().zip(answers) {
+            let Some(snippet) = answer.flatten() else {
+                unread = true;
+                continue;
+            };
+            let Some(snippet) = snippet else {
+                continue;
+            };
+            if hits.len() == limit {
+                return Ok((hits, true));
+            }
+            hits.push(DocumentHit {
+                node_id: candidate.node_id,
+                project_id: candidate.project_id,
+                title: candidate.title.clone(),
+                path: candidate.path.clone(),
+                snippet,
+            });
+        }
+        if unread {
+            return Ok((hits, true));
+        }
+    }
+    Ok((hits, false))
+}
+
 pub fn search_code(
     state: &AppState,
     request: CodeSearchRequest,
@@ -125,48 +194,16 @@ pub fn search_code(
             MAX_CODE_FILES + 1,
         )
         .map_err(|error| error.to_string())?;
-    let mut truncated = candidates.len() > MAX_CODE_FILES;
-    let mut hits = Vec::new();
-    for candidate in candidates.into_iter().take(MAX_CODE_FILES) {
-        if CODE_SEARCH_GENERATION.load(Ordering::SeqCst) != generation {
-            return Err("operation cancelled: You stopped the code search.".to_string());
-        }
-        if started.elapsed() >= CODE_SEARCH_BUDGET {
-            truncated = true;
-            break;
-        }
-        if !hangar_protect::should_search_code(&candidate.path)
-            || hangar_protect::is_sensitive_path(&candidate.absolute_path)
-            || hangar_protect::is_strong_protected_path(&candidate.absolute_path)
-            || candidate
-                .size
-                .is_some_and(|size| size < 0 || size as u64 > MAX_CODE_FILE_BYTES)
-        {
-            continue;
-        }
-        let Ok(body) = hangar_fs::read_local_text_no_recall(
-            Path::new(&candidate.absolute_path),
-            MAX_CODE_FILE_BYTES,
-        ) else {
-            continue;
-        };
-        if let Some(snippet) = match_snippet(&body, &terms) {
-            if hits.len() == limit {
-                truncated = true;
-                break;
-            }
-            hits.push(DocumentHit {
-                node_id: candidate.node_id,
-                project_id: candidate.project_id,
-                title: candidate.title,
-                path: candidate.path,
-                snippet,
-            });
-        }
-    }
+    let (hits, truncated) = read_candidates(
+        &candidates[..candidates.len().min(MAX_CODE_FILES)],
+        &terms,
+        limit,
+        || CODE_SEARCH_GENERATION.load(Ordering::SeqCst) != generation,
+        || started.elapsed() >= CODE_SEARCH_BUDGET,
+    )?;
     Ok(DocumentSearchResult {
         hits,
-        truncated,
+        truncated: truncated || candidates.len() > MAX_CODE_FILES,
         duration_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -235,6 +272,63 @@ mod tests {
         let snippet = match_snippet(&long, &terms_for("x")).unwrap();
         assert!(snippet.ends_with('…'));
         assert!(snippet.chars().count() < 200);
+    }
+
+    /// Files read side by side are shown in the list's order, and a search that ends early
+    /// says so: at the number asked for, at a Stop, or when its time is up.
+    #[test]
+    fn results_keep_the_order_of_the_list_and_say_when_files_were_left_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let candidates: Vec<CodeSearchCandidate> = (0..BATCH_FILES as i64 + 60)
+            .map(|index| {
+                let path = format!("f{index}.rs");
+                let file = temp.path().join(&path);
+                let word = if index % 3 == 0 { "rocket" } else { "other" };
+                std::fs::write(&file, format!("// {word}\n")).unwrap();
+                CodeSearchCandidate {
+                    node_id: index,
+                    project_id: 1,
+                    title: path.clone(),
+                    path,
+                    absolute_path: file.to_string_lossy().into_owned(),
+                    size: Some(10),
+                }
+            })
+            .collect();
+        let terms = terms_for("rocket");
+        let matching: Vec<i64> = (0..candidates.len() as i64).step_by(3).collect();
+        let ids = |hits: &[DocumentHit]| hits.iter().map(|hit| hit.node_id).collect::<Vec<_>>();
+        let never = || false;
+
+        let (hits, truncated) = read_candidates(&candidates, &terms, 200, never, never).unwrap();
+        assert_eq!(ids(&hits), matching);
+        assert!(!truncated);
+        let all = matching.len();
+        let (hits, truncated) = read_candidates(&candidates, &terms, all, never, never).unwrap();
+        assert_eq!((hits.len(), truncated), (all, false));
+        let (hits, truncated) = read_candidates(&candidates, &terms, 90, never, never).unwrap();
+        assert_eq!(ids(&hits), matching[..90]);
+        assert!(truncated);
+
+        // Time runs out inside the second batch: the first one is whole.
+        let asked = AtomicU64::new(0);
+        let late = || asked.fetch_add(1, Ordering::SeqCst) >= BATCH_FILES as u64 + 8;
+        let (hits, truncated) = read_candidates(&candidates, &terms, 200, never, late).unwrap();
+        let first = matching
+            .iter()
+            .filter(|id| **id < BATCH_FILES as i64)
+            .count();
+        assert_eq!(ids(&hits)[..first], matching[..first]);
+        assert!(hits.len() < all && hits.is_sorted_by_key(|hit| hit.node_id));
+        assert!(truncated);
+
+        // Stop inside the first batch: an error, and the second one is never started.
+        let asked = AtomicU64::new(0);
+        let stop = || asked.fetch_add(1, Ordering::SeqCst) >= 20;
+        assert!(read_candidates(&candidates, &terms, 200, stop, never)
+            .unwrap_err()
+            .contains("operation cancelled"));
+        assert!(asked.into_inner() <= BATCH_FILES as u64 + 1);
     }
 
     #[test]

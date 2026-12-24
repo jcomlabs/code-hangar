@@ -116,6 +116,7 @@ impl AuthorizedLocalPath {
         self.requested.is_directory()
     }
 
+    #[cfg(feature = "mutation")]
     pub fn content_blake3(&self, max_bytes: u64) -> Result<String, String> {
         self.requested.content_blake3(max_bytes)
     }

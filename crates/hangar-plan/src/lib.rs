@@ -19,6 +19,7 @@ use hangar_core::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
@@ -52,6 +53,16 @@ pub fn build_operation_plan(
     target_node_id: i64,
     action_label: &str,
 ) -> PlanResult<OperationPlan> {
+    build_operation_plan_checked(conn, target_node_id, action_label, None).map(|(plan, _)| plan)
+}
+
+/// [`build_operation_plan`], and the files it was worked out from: a change that has just
+/// checked the plan's fingerprint acts on exactly those files, not on a second reading.
+pub fn build_operation_plan_and_accounting(
+    conn: &Connection,
+    target_node_id: i64,
+    action_label: &str,
+) -> PlanResult<(OperationPlan, AccountingResult)> {
     build_operation_plan_checked(conn, target_node_id, action_label, None)
 }
 
@@ -62,6 +73,7 @@ pub fn build_operation_plan_with_cancel(
     cancel: &AtomicBool,
 ) -> PlanResult<OperationPlan> {
     build_operation_plan_checked(conn, target_node_id, action_label, Some(cancel))
+        .map(|(plan, _)| plan)
 }
 
 fn build_operation_plan_checked(
@@ -69,7 +81,7 @@ fn build_operation_plan_checked(
     target_node_id: i64,
     action_label: &str,
     cancel: Option<&AtomicBool>,
-) -> PlanResult<OperationPlan> {
+) -> PlanResult<(OperationPlan, AccountingResult)> {
     check_cancelled(cancel)?;
     let accounting = match cancel {
         Some(cancel) => recoverable_for_target_cancellable(conn, target_node_id, cancel)
@@ -120,7 +132,7 @@ fn build_operation_plan_checked(
 
     let mutation_scope = mutation_scope(&accounting);
     let orphaned_files = accounting.orphaned_files.clone();
-    Ok(OperationPlan {
+    let plan = OperationPlan {
         mutation_scope,
         plan_id: format!("preview-{target_node_id}-{}", Utc::now().timestamp_millis()),
         schema: "operation_plan/1".to_string(),
@@ -128,8 +140,8 @@ fn build_operation_plan_checked(
         target,
         action_label: action_label.to_string(),
         items,
-        recoverable_bytes: accounting.summary.recoverable_bytes,
-        shared_assets: accounting.shared_assets,
+        recoverable_bytes: accounting.summary.recoverable_bytes.clone(),
+        shared_assets: accounting.shared_assets.clone(),
         dangling_after,
         sensitive_files,
         protected_hits,
@@ -146,7 +158,8 @@ fn build_operation_plan_checked(
         external_services_unaffected: true,
         target_fingerprint: fingerprint,
         orphaned_files,
-    })
+    };
+    Ok((plan, accounting))
 }
 
 fn mutation_scope(accounting: &hangar_accounting::AccountingResult) -> hangar_core::MutationScope {
@@ -680,11 +693,12 @@ fn dangling_after(
             let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
+            // CROSS JOIN here too: the issues of these files first, then their rows.
             let sql = format!(
                 "SELECT ri.source_nav_id, ni.node_id, COALESCE(ni.path, ''),
                         ri.target, ri.confidence, ri.kind
                  FROM relationship_issue ri
-                 JOIN nav_item ni ON ni.id = ri.source_nav_id
+                 CROSS JOIN nav_item ni ON ni.id = ri.source_nav_id
                  WHERE ri.source_nav_id IN ({placeholders})
                    AND ni.project_id = ?
                    {local_sql_tail}"
@@ -1172,13 +1186,16 @@ fn target_fingerprint(
     serde_json::to_writer(Blake3Writer(&mut hasher), action_label)?;
 
     write_field(&mut hasher, false, "candidates");
-    hasher.update(b"[");
+    // Collected into large pieces first: hashing each quote and comma by itself takes seconds
+    // on a large project. The bytes hashed are the same.
+    let mut rows = std::io::BufWriter::with_capacity(64 * 1024, Blake3Writer(&mut hasher));
+    rows.write_all(b"[")?;
     for (index, candidate) in ordered_candidates.into_iter().enumerate() {
         if index % 4096 == 0 {
             check_cancelled(cancel)?;
         }
         if index > 0 {
-            hasher.update(b",");
+            rows.write_all(b",")?;
         }
         let row = FingerprintCandidate {
             project_id: candidate.project_id,
@@ -1201,9 +1218,11 @@ fn target_fingerprint(
                 .mutation_owned_node_ids
                 .contains(&candidate.node_id),
         };
-        serde_json::to_writer(Blake3Writer(&mut hasher), &row)?;
+        serde_json::to_writer(&mut rows, &row)?;
     }
-    hasher.update(b"]");
+    rows.write_all(b"]")?;
+    rows.flush()?;
+    drop(rows);
 
     write_field(&mut hasher, false, "recoverableNodeIds");
     serde_json::to_writer(Blake3Writer(&mut hasher), &recoverable_node_ids)?;
@@ -2207,6 +2226,15 @@ mod tests {
             [],
         )
         .unwrap();
+        // Enough files for the list to be hashed in several pieces.
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+             INSERT INTO node(id, kind, path, name, size_apparent, present)
+             SELECT i, 'file', 'more/' || i || '.md', i || '.md', i, 1 FROM n;
+             INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind)
+             SELECT id, 1, id, path, name, 'file' FROM node WHERE id >= 100;",
+        )
+        .unwrap();
 
         let accounting = recoverable_for_target(&conn, 1).unwrap();
         let target = load_target(&conn, 1, accounting.target_project_id).unwrap();
@@ -2331,9 +2359,44 @@ mod tests {
             git_warnings: sorted_refs(&git),
         };
         let expected_bytes = serde_json::to_vec(&legacy).unwrap();
+        assert!(expected_bytes.len() > 200_000, "{}", expected_bytes.len());
         let expected_hash = format!("v2:{}", blake3::hash(&expected_bytes).to_hex());
         // Feature-independent across `-p hangar-plan` (preserve_order off) and `--workspace` (preserve_order on).
         assert_eq!(streamed, expected_hash);
+    }
+
+    #[test]
+    fn a_plan_and_its_files_come_from_one_reading() {
+        let conn = test_conn();
+        conn.execute_batch(
+            "INSERT INTO node(id, kind, path, name, present)
+             VALUES(1, 'project', 'fixture://one-reading', 'one-reading', 1),
+                   (2, 'file', 'fixture://one-reading/a.md', 'a.md', 1),
+                   (3, 'file', 'fixture://one-reading/b.bin', 'b.bin', 1);
+             INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind, is_sensitive)
+             VALUES(10, 1, 2, 'a.md', 'a.md', 'file', 0),
+                   (11, 1, 3, 'b.bin', 'b.bin', 'file', 1);",
+        )
+        .unwrap();
+        let alone = build_operation_plan(&conn, 1, "Review & clean").unwrap();
+        let (plan, files) =
+            build_operation_plan_and_accounting(&conn, 1, "Review & clean").unwrap();
+        assert_eq!(plan.target_fingerprint, alone.target_fingerprint);
+        assert_eq!(plan.recoverable_bytes, files.summary.recoverable_bytes);
+        assert_eq!(plan.shared_assets, files.shared_assets);
+        assert_eq!(
+            files.recoverable_node_ids,
+            std::collections::HashSet::from([2]),
+            "the private file isn't space to free"
+        );
+        assert_eq!(
+            files
+                .candidates
+                .iter()
+                .map(|file| file.nav_id)
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
     }
 
     #[test]

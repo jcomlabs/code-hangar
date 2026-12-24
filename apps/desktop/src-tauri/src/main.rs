@@ -1157,7 +1157,8 @@ async fn quick_open(
     limit: Option<usize>,
 ) -> Result<Vec<QuickOpenResult>, String> {
     let app_state = state.inner().clone();
-    run_blocking(move || hangar_api::quick_open(&app_state, query, limit)).await
+    let turn = hangar_api::quick_open_turn(&app_state);
+    run_blocking(move || hangar_api::quick_open_typed(&app_state, query, limit, &turn)).await
 }
 
 #[tauri::command]
@@ -1246,10 +1247,10 @@ async fn session_preview(
         // Validate that this exact path belongs to the backend's allow-listed
         // session inventory before showing any native question for it.
         let _bounded = hangar_api::session_preview_window(path.clone(), false, None, false)?;
-        let digest = guard.content_blake3(128 * 1024 * 1024)?;
+        // The file is pinned until the text is read. It isn't hashed whole: one conversation can
+        // live in an app's database of several gigabytes.
         if !native_destructive_confirmation::confirm_session_content_reveal(
             guard.facts(),
-            &digest,
             reveal,
             max_bytes,
             load_full,
@@ -6997,6 +6998,12 @@ fn main() {
             app.manage(data_guard);
             app.manage(shell_inbox);
             app.manage(state.clone());
+            {
+                let app = app.handle().clone();
+                hangar_api::set_project_apps_listener(Box::new(move || {
+                    let _ = app.emit("project-apps-changed", ());
+                }));
+            }
             if let Some(window) = app.get_webview_window("main") {
                 resident::record_question_owner(&window);
             }
@@ -7948,6 +7955,28 @@ mod restart_order_tests {
 
 #[cfg(test)]
 mod native_window_tests {
+    /// A conversation can be shown whole whatever the size of the file it is in: one database
+    /// can hold every conversation of an app. The person's yes is about the pinned file, which
+    /// is checked again after the answer and before the text is read.
+    #[test]
+    fn showing_a_conversation_never_reads_its_whole_file_before_asking() {
+        let source = include_str!("main.rs");
+        let body = source
+            .split("\nasync fn session_preview(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("session_preview is defined");
+        assert!(!body.contains("blake3"), "{body}");
+        let (_, answered) = body
+            .split_once("confirm_session_content_reveal(")
+            .expect("session_preview asks the person");
+        let (unchecked, checked) = answered
+            .split_once("guard.verify()?;")
+            .expect("the file is checked after the answer");
+        assert!(!unchecked.contains("session_preview_window("), "{body}");
+        assert!(checked.contains("session_preview_window(path, reveal, max_bytes, load_full)"));
+    }
+
     /// Every Windows question and window of the desktop opens through
     /// `hangar_api::native_question` (owner + test refusal) or `key_prompt` (which uses its
     /// owner and refusal); a new direct call would skip both.

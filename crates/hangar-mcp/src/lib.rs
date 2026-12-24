@@ -28,6 +28,8 @@ compile_error!("Tests that link hangar-api must not be built with --release: a r
 
 use std::io::{self, BufRead, Read, Write};
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hangar_agent::{AgentMethod, AgentRequest, AgentResponse};
 use hangar_api::key_requests::{wipe_json, WipedOnDrop, Zeroize};
@@ -61,6 +63,7 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
 /// MCP resource-not-found (spec code, distinct from JSON-RPC method-not-found). Used
 /// when a `resources/read` names a resource we do not expose.
 const RESOURCE_NOT_FOUND: i64 = -32002;
@@ -516,7 +519,7 @@ fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "get_project_context",
             title: "Get project docs",
-            description: "Get a project's summary and its project docs (README, AGENTS.md and similar): names and paths only, never file contents.",
+            description: "Get a project's details and its project docs (README, AGENTS.md and similar), the main ones first and at most 80: names and paths only, never file contents. contextCount says how many there are in all. For what the README says and how to run the project, use call_app_action project_context_summary.",
             method: AgentMethod::AgentProjectContext,
             input_schema: project_id_schema,
             gate: ToolGate::Read("read_structure"),
@@ -525,7 +528,7 @@ fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "list_context_files",
             title: "List project docs",
-            description: "List just a project's docs (names and paths, never file contents).",
+            description: "List just a project's docs (names and paths, never file contents), the main ones first and at most 80. contextCount says how many there are in all.",
             method: AgentMethod::ListContextFiles,
             input_schema: project_id_schema,
             gate: ToolGate::Read("read_structure"),
@@ -534,7 +537,7 @@ fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "list_project_nav",
             title: "List project files",
-            description: "Page through a project's folders and files (names, sizes and flags, never file contents). Pass a parentNavId to go into a folder.",
+            description: "Page through a project's folders and files (names, sizes and flags, never file contents). Pass a parentNavId to go into a folder. To get the ids of a path such as docs/guide.md, use call_app_action project_nav_path.",
             method: AgentMethod::ListProjectNav,
             input_schema: nav_children_schema,
             gate: ToolGate::Read("read_structure"),
@@ -598,7 +601,7 @@ fn tools() -> Vec<ToolDef> {
         ToolDef {
             name: "list_orphan_assets",
             title: "List files with no known links",
-            description: "List media, model and data files in a project that nothing appears to link to. That's a hint, not proof they're unused. Read-only; nothing is ever deleted here.",
+            description: "List media, model and data files in a project that nothing appears to link to, the largest first. total counts all of them, also those left out by limit. That's a hint, not proof they're unused. Read-only; nothing is ever deleted here.",
             method: AgentMethod::ListOrphanAssets,
             input_schema: orphan_assets_schema,
             gate: ToolGate::Read("read_graph"),
@@ -798,9 +801,11 @@ fn method_for_tool(name: &str) -> Option<AgentMethod> {
 /// failure — not as a JSON-RPC protocol error.
 fn agent_response_to_tool_result(response: AgentResponse) -> Value {
     if response.ok {
+        // On one line: laid out over many, the same JSON is about a quarter longer, and an app
+        // shows its model only so much of an answer.
         let text = response
             .result
-            .map(|value| serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()))
+            .map(|value| value.to_string())
             .unwrap_or_default();
         json!({
             "content": [{ "type": "text", "text": text }],
@@ -826,9 +831,11 @@ pub struct ConnectedAppServer {
     token: WipedOnDrop<String>,
     /// The client said at `initialize` that it can show the person a form
     /// (`capabilities.elicitation`).
-    elicitation: std::cell::Cell<bool>,
+    elicitation: AtomicBool,
     /// Ids of the form requests this server sent (`elicitation/create`).
-    form_requests: std::cell::Cell<u64>,
+    form_requests: AtomicU64,
+    /// How many reads are being answered beside the session's queue.
+    reads_running: AtomicUsize,
     /// How long a tool call waits for the outcome of an AI request.
     outcome_wait: std::time::Duration,
 }
@@ -857,8 +864,9 @@ impl ConnectedAppServer {
         Self {
             state,
             token,
-            elicitation: std::cell::Cell::new(false),
-            form_requests: std::cell::Cell::new(0),
+            elicitation: AtomicBool::new(false),
+            form_requests: AtomicU64::new(0),
+            reads_running: AtomicUsize::new(0),
             outcome_wait: AI_REQUEST_WAIT,
         }
     }
@@ -882,7 +890,55 @@ impl ConnectedAppServer {
     /// no newline is reported as oversized and ends the session (rather than growing
     /// memory unbounded or risking a desync) — mirroring the fixed-buffer discipline
     /// of the named-pipe path.
-    pub fn serve(&self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    ///
+    /// A read is answered on its own thread, so a slow one doesn't hold up the questions sent
+    /// after it. Everything else keeps its place in the queue. The input ending doesn't stop
+    /// the reads still running: their answers are sent first.
+    pub fn serve(&self, input: impl BufRead, output: impl Write + Send) -> io::Result<()> {
+        // A message is written whole under this lock, so two answers never mix.
+        let output = Mutex::new(output);
+        std::thread::scope(|scope| self.serve_lines(input, &output, scope))
+    }
+
+    /// Answers a line on its own thread, when it only reads and fewer than
+    /// [`READS_BESIDE_THE_QUEUE`] are being answered so. Otherwise it returns false and the
+    /// line is answered in the queue.
+    fn answer_beside<'scope, W: Write + Send>(
+        &'scope self,
+        line: &str,
+        output: &'scope Mutex<W>,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+    ) -> bool {
+        let Some(id) = id_of_a_read(line) else {
+            return false;
+        };
+        // Only this thread adds to the count, so it can't pass the limit between the two.
+        if self.reads_running.load(Ordering::Acquire) >= READS_BESIDE_THE_QUEUE {
+            return false;
+        }
+        self.reads_running.fetch_add(1, Ordering::AcqRel);
+        let line = WipedOnDrop::new(line.to_string());
+        let started = std::thread::Builder::new().spawn_scoped(scope, move || {
+            if let Some(answer) = answer_even_if_it_fails(id, || self.handle_line(&line)) {
+                // An app that hung up reads no more answers.
+                let _ = write_line(&mut *locked(output), &answer);
+            }
+            // Only once it is written: an app that doesn't read its answers gets no more
+            // threads than this.
+            self.reads_running.fetch_sub(1, Ordering::AcqRel);
+        });
+        if started.is_err() {
+            self.reads_running.fetch_sub(1, Ordering::AcqRel);
+        }
+        started.is_ok()
+    }
+
+    fn serve_lines<'scope, W: Write + Send>(
+        &'scope self,
+        mut input: impl BufRead,
+        output: &'scope Mutex<W>,
+        scope: &'scope std::thread::Scope<'scope, '_>,
+    ) -> io::Result<()> {
         // A line may carry the session token or other private text: the buffer is
         // overwritten before each read and when serving ends.
         let mut raw = WipedOnDrop::new(Vec::new());
@@ -898,7 +954,7 @@ impl ConnectedAppServer {
             // message. Report it once and end the session.
             if raw.len() > MAX_LINE_BYTES && raw.last() != Some(&b'\n') {
                 write_line(
-                    &mut output,
+                    &mut *locked(output),
                     &error_response(
                         Value::Null,
                         INVALID_REQUEST,
@@ -911,7 +967,7 @@ impl ConnectedAppServer {
                 Ok(text) => text.trim_end_matches(['\r', '\n']),
                 Err(_) => {
                     write_line(
-                        &mut output,
+                        &mut *locked(output),
                         &error_response(Value::Null, PARSE_ERROR, "Request was not valid UTF-8."),
                     )?;
                     continue;
@@ -920,12 +976,15 @@ impl ConnectedAppServer {
             if line.trim().is_empty() {
                 continue;
             }
+            if self.answer_beside(line, output, scope) {
+                continue;
+            }
             let response = {
-                let mut ask = |message: &str| self.ask_in_form(&mut input, &mut output, message);
+                let mut ask = |message: &str| self.ask_in_form(&mut input, output, message);
                 self.handle_line_with(line, &mut ask)
             };
             if let Some(response) = response {
-                write_line(&mut output, &response)?;
+                write_line(&mut *locked(output), &response)?;
             }
         }
     }
@@ -937,11 +996,10 @@ impl ConnectedAppServer {
     fn ask_in_form(
         &self,
         input: &mut impl BufRead,
-        output: &mut impl Write,
+        output: &Mutex<impl Write>,
         message: &str,
     ) -> FormAnswer {
-        let number = self.form_requests.get() + 1;
-        self.form_requests.set(number);
+        let number = self.form_requests.fetch_add(1, Ordering::Relaxed) + 1;
         let id = Value::String(format!("code-hangar-confirm-{number}"));
         let request = json!({
             "jsonrpc": "2.0",
@@ -962,7 +1020,7 @@ impl ConnectedAppServer {
                 }
             }
         });
-        if write_line(output, &request.to_string()).is_err() {
+        if write_line(&mut *locked(output), &request.to_string()).is_err() {
             return FormAnswer::NotAsked;
         }
         let mut raw = WipedOnDrop::new(Vec::new());
@@ -1006,7 +1064,7 @@ impl ConnectedAppServer {
                     INVALID_REQUEST,
                     "Code Hangar is waiting for the person's answer in the confirmation form.",
                 );
-                if write_line(output, &busy).is_err() {
+                if write_line(&mut *locked(output), &busy).is_err() {
                     return FormAnswer::NotAsked;
                 }
             }
@@ -1017,8 +1075,7 @@ impl ConnectedAppServer {
     /// JSON-RPC stream; callers must route logs to stderr.
     pub fn run_stdio(&self) -> io::Result<()> {
         let stdin = io::stdin();
-        let stdout = io::stdout();
-        self.serve(stdin.lock(), stdout.lock())
+        self.serve(stdin.lock(), io::stdout())
     }
 
     /// Handle one JSON-RPC line. Returns `Some(json)` to send back, or `None` for
@@ -1033,6 +1090,8 @@ impl ConnectedAppServer {
         line: &str,
         ask: &mut dyn FnMut(&str) -> FormAnswer,
     ) -> Option<String> {
+        #[cfg(test)]
+        tests::made_up_read(line);
         if line.len() > MAX_LINE_BYTES {
             return Some(error_response(
                 Value::Null,
@@ -1123,11 +1182,12 @@ impl ConnectedAppServer {
     /// are explicitly rejected and no batch capability is advertised.
     fn initialize_result(&self, params: &Value) -> Value {
         // Whether the client can show the person a form (MCP elicitation).
-        self.elicitation.set(
+        self.elicitation.store(
             params
                 .get("capabilities")
                 .and_then(|capabilities| capabilities.get("elicitation"))
                 .is_some_and(Value::is_object),
+            Ordering::Relaxed,
         );
         let offered = params.get("protocolVersion").and_then(Value::as_str);
         let protocol_version = match offered {
@@ -1231,7 +1291,7 @@ impl ConnectedAppServer {
         }
         let token = self.token.as_str();
         if form_confirmed
-            && self.elicitation.get()
+            && self.elicitation.load(Ordering::Relaxed)
             && hangar_api::ai_app_answer(
                 &self.state,
                 token,
@@ -1314,10 +1374,52 @@ fn agent_text(value: &Value, is_error: bool) -> Value {
     json!({
         "content": [{
             "type": "text",
-            "text": serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+            "text": value.to_string()
         }],
         "isError": is_error
     })
+}
+
+/// How many reads are answered beside the session's queue at once. One more is answered in the
+/// queue, so whatever comes after it waits.
+const READS_BESIDE_THE_QUEUE: usize = 4;
+
+/// The id of a tool call that only reads: it changes nothing, asks nobody and isn't handed to
+/// the running desktop. `None` for every other message.
+fn id_of_a_read(line: &str) -> Option<Value> {
+    let message = WipedJson::new(serde_json::from_str(line).ok()?);
+    let text = |at: &str| {
+        message
+            .pointer(at)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let reads = text("/method") == "tools/call"
+        && match text("/params/name") {
+            "call_app_action" => {
+                hangar_api::ai_client_surface::only_reads(text("/params/arguments/action"))
+            }
+            name => tools()
+                .iter()
+                .any(|tool| tool.name == name && tool.behavior == ToolBehavior::ReadOnly),
+        };
+    message.get("id").filter(|_| reads).cloned()
+}
+
+/// A read that fails inside (a panic) still gets an answer. Without one the app would wait for
+/// it for ever: the session goes on, so it never sees the connection close.
+fn answer_even_if_it_fails(id: Value, answer: impl FnOnce() -> Option<String>) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer)).unwrap_or_else(|_| {
+        Some(error_response(
+            id,
+            INTERNAL_ERROR,
+            "Code Hangar couldn't answer this. Nothing was changed.",
+        ))
+    })
+}
+
+fn locked<W>(output: &Mutex<W>) -> MutexGuard<'_, W> {
+    output.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn write_line(output: &mut impl Write, response: &str) -> io::Result<()> {
@@ -1327,6 +1429,17 @@ fn write_line(output: &mut impl Write, response: &str) -> io::Result<()> {
 }
 
 fn success_response(id: Value, result: Value) -> String {
+    let answer = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+    if answer.len() <= hangar_agent::MAX_RESPONSE_BYTES {
+        return answer;
+    }
+    // An app that gets more than it accepts in one message drops the connection.
+    let refusal = format!(
+        "That answer is too large to send ({} MB; the most is {} MB), so it was left out. Ask for less: a smaller limit, one folder or one file.",
+        answer.len().div_ceil(1024 * 1024),
+        hangar_agent::MAX_RESPONSE_BYTES / (1024 * 1024)
+    );
+    let result = json!({ "content": [{ "type": "text", "text": refusal }], "isError": true });
     json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
 }
 
@@ -1362,6 +1475,145 @@ mod tests {
 
     fn parse(response: &str) -> Value {
         serde_json::from_str(response).expect("valid JSON-RPC response")
+    }
+
+    #[test]
+    fn only_calls_that_just_read_are_answered_beside_each_other() {
+        let line = |method: &str, name: &str, arguments: Value| {
+            json!({ "jsonrpc": "2.0", "id": 1, "method": method,
+                    "params": { "name": name, "arguments": arguments } })
+            .to_string()
+        };
+        let action = |name: &str| line("tools/call", "call_app_action", json!({ "action": name }));
+        for read in [
+            line("tools/call", "list_project_nav", json!({})),
+            action("project_recoverable_summary"),
+        ] {
+            assert_eq!(id_of_a_read(&read), Some(json!(1)), "{read}");
+        }
+        for queued in [
+            line("tools/call", "request_delete_files", json!({})),
+            line("tools/call", "add_comment", json!({})),
+            line("tools/list", "list_project_nav", json!({})),
+            line("tools/call", "no_such_tool", json!({})),
+            action("mark_project_reviewed"),
+            action("mutation_move_start"),
+            action("file_reveal"),
+            action("show_project"),
+            // Answered by the running desktop.
+            action("standalone_read"),
+            action("ai_provider_models"),
+            action("no_such_action"),
+            "not json".to_string(),
+            line("tools/call", "list_project_nav", json!({})).replace("\"id\":1,", ""),
+        ] {
+            assert_eq!(id_of_a_read(&queued), None, "{queued}");
+        }
+    }
+
+    /// More reads than run at once, and the input ending at once: each is answered, on its
+    /// own whole line.
+    #[test]
+    fn every_read_is_answered_whole_after_the_input_ends() {
+        let script: String = (0..40)
+            .map(|id| {
+                json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                        "params": { "name": "list_catalog", "arguments": {} } })
+                .to_string()
+                    + "\n"
+            })
+            .collect();
+        let mut output = Vec::new();
+        server()
+            .serve(io::Cursor::new(script), &mut output)
+            .unwrap();
+        let mut ids: Vec<i64> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| parse(line)["id"].as_i64().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..40).collect::<Vec<_>>());
+    }
+
+    /// A slow read holds up nothing sent after it, and one that fails inside is answered too,
+    /// with the session going on. (Which read does what: see `tests::made_up_read`.)
+    #[test]
+    fn a_slow_or_failing_read_holds_up_nothing_else() {
+        struct Seen(Vec<u8>);
+        impl Write for Seen {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if String::from_utf8_lossy(&self.0).contains("\"id\":\"ping\"") {
+                    PING_ANSWERED.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+        let read = |id: &str| {
+            json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": "list_catalog", "arguments": {} } })
+            .to_string()
+        };
+        let script = [
+            read(WAITS_FOR_THE_PING),
+            read(FAILS_INSIDE),
+            json!({ "jsonrpc": "2.0", "id": "ping", "method": "ping" }).to_string(),
+            read("after"),
+        ]
+        .join("\n");
+        let mut output = Seen(Vec::new());
+        server()
+            .serve(io::Cursor::new(script), &mut output)
+            .unwrap();
+        let answers: Vec<Value> = String::from_utf8(output.0)
+            .unwrap()
+            .lines()
+            .map(parse)
+            .collect();
+        let at = |id: &str| answers.iter().position(|answer| answer["id"] == id);
+        assert_eq!(answers.len(), 4, "{answers:?}");
+        assert!(at("ping") < at(WAITS_FOR_THE_PING), "{answers:?}");
+        let failed = &answers[at(FAILS_INSIDE).unwrap()];
+        assert_eq!(failed["error"]["code"], INTERNAL_ERROR);
+        assert!(at("after").is_some());
+    }
+
+    const WAITS_FOR_THE_PING: &str = "waits for the ping";
+    const FAILS_INSIDE: &str = "fails inside";
+    static PING_ANSWERED: AtomicBool = AtomicBool::new(false);
+
+    /// Makes a read slow, or fail, by its id.
+    pub(super) fn made_up_read(line: &str) {
+        if line.contains(FAILS_INSIDE) {
+            panic!("a made-up failure inside a read");
+        }
+        if line.contains(WAITS_FOR_THE_PING) {
+            let started = std::time::Instant::now();
+            while !PING_ANSWERED.load(Ordering::Acquire)
+                && started.elapsed() < std::time::Duration::from_secs(10)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_too_large_to_send_is_refused_instead() {
+        let text = |bytes: usize| success_response(json!(7), json!({ "text": "a".repeat(bytes) }));
+        assert!(text(1024 * 1024).len() > 1024 * 1024);
+        let refused = text(hangar_agent::MAX_RESPONSE_BYTES);
+        assert!(refused.len() < 1_000);
+        let refused = parse(&refused);
+        assert_eq!(refused["id"], 7);
+        assert_eq!(refused["result"]["isError"], true);
+        assert!(refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("too large to send"));
     }
 
     fn server() -> ConnectedAppServer {

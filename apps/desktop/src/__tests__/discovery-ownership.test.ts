@@ -2,7 +2,8 @@
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
-import { documentSearchCriteriaKey } from "../documentSearch";
+import { codeFilesNotReadNote, documentSearchCriteriaKey } from "../documentSearch";
+import { appendSearchHits } from "../liveSearchResults";
 
 const source = ts.createSourceFile("App.tsx", readFileSync(new URL("../App.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 function callback(name: string, bindings: Record<string, unknown>): (...args: unknown[]) => Promise<void> {
@@ -16,7 +17,9 @@ function callback(name: string, bindings: Record<string, unknown>): (...args: un
   };
   visit(source);
   if (!found) throw new Error(`Missing callback ${name}`);
-  const js = ts.transpileModule(`const run = ${found.getText(source)};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  // A module loaded on demand comes from the test's `loadModule`.
+  const js = ts.transpileModule(`const run = ${found.getText(source)};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+    .replace(/\bimport\(/g, "loadModule(");
   return new Function(...Object.keys(bindings), `${js}; return run;`)(...Object.values(bindings));
 }
 
@@ -94,6 +97,36 @@ describe("search feedback and file opening after navigation", () => {
     fail(new Error("The original project's index is busy."));
     await pending;
     expect(setStatusText.mock.calls.flat().includes("The original project's index is busy.")).toBe(visible);
+  });
+
+  it.each([
+    ["cut short with nothing found", true, 0, "Code Hangar didn't get to every code file. Search one project, or add a folder under More filters."],
+    ["cut short with a full list", true, 2, "Showing the first 2 search results."],
+    ["complete", false, 1, "Search inside files found 1 code file too."]
+  ])("the status line of a code search %s", async (_case, truncated, found, line) => {
+    const keep = () => {};
+    const setStatusText = vi.fn();
+    const criteria = { query: "example", scope: "all" as const, projectId: null, indexedKind: "context", pathFilter: "", nameFilter: "", limit: 2, includeFixtureProjects: true, level: "code" as const };
+    await callback("runDocumentSearch", {
+      api: {
+        searchDocuments: async () => ({ hits: [], truncated: false, durationMs: 1 }),
+        searchCode: async () => ({ hits: Array.from({ length: found }, (_, index) => ({ nodeId: index, projectId: 1, title: "a.rs", path: `${index}/a.rs`, snippet: "" })), truncated, durationMs: 1 })
+      },
+      loadModule: async () => ({ appendSearchHits }), codeFilesNotReadNote,
+      documentSearchSeq: { current: 0 }, deepSearchJob: { current: null },
+      visibleDocumentSearchCriteriaRef: { current: documentSearchCriteriaKey(criteria) }, documentSearchCriteriaKey,
+      documentScope: "all", selectedProjectId: null, currentDocumentProjectAvailable: false,
+      documentQuery: criteria.query, documentKind: criteria.indexedKind, documentNameFilter: "", documentPathFilter: "",
+      documentLimit: criteria.limit, demosVisible: true, documentSearchLevel: "code", deepSearchIncludeGenerated: false,
+      documentIncludeCode: true, codeSearching: false, performanceMode: "balanced",
+      setCodeSearchNote: keep, setCodeSearchTruncated: keep, setCodeSearching: keep,
+      setDeepSearching: keep, setDeepSearchStatus: keep, setDeepSearchNote: keep,
+      setDocumentHits: keep, setDocumentSearchTruncated: keep, setDocumentSearchDuration: keep,
+      setDocumentSearchError: keep, setDocumentSearching: keep, setDocumentSearchRan: keep,
+      setDocumentSearchCriteria: keep, setStatusText, yieldToUi: () => Promise.resolve(),
+      backendErrorLine: (error: Error) => error.message
+    })();
+    expect(setStatusText).toHaveBeenLastCalledWith(line);
   });
 
   it("keeps Back in control when the abandoned result fails to open", async () => {

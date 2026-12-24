@@ -1655,6 +1655,8 @@ $acceptanceTrustedPathDirectories = @(
   (Join-Path $systemRoot 'System32')
   $systemRoot
   (Join-Path $systemRoot 'System32\WindowsPowerShell\v1.0')
+  # Last, as in the release build, so nothing else in that folder can win a name.
+  [IO.Path]::GetDirectoryName([string]$acceptanceToolchain.Nasm)
 )
 $includeRoots = @($nativeSelection.VcInclude) + @($nativeSelection.SdkIncludeRoots)
 $libRoots = @($nativeSelection.VcLib) + @($nativeSelection.SdkLibRoots)
@@ -1714,6 +1716,8 @@ $acceptanceNativeBuildEnvironment = @{
   WindowsSDKVersion = ([string]$nativeSelection.SdkVersion + '\')
   UniversalCRTSdkDir = ([IO.Path]::GetFullPath($nativeSelection.SdkRoot) + '\')
   UCRTVersion = [string]$nativeSelection.SdkVersion
+  # The tests run the encryption code that is shipped, or the build stops (see packaging-common.ps1).
+  OPENSSL_RUST_USE_NASM = '1'
 }
 $targetSuffix = 'X86_64_PC_WINDOWS_MSVC'
 $acceptanceNativeBuildEnvironment["CC_$targetSuffix"] = [string]$nativeSelection.Tools.Compiler

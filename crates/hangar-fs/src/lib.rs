@@ -1747,7 +1747,18 @@ pub fn validate_wsl_content_ancestors_after_opt_in(path: &Path) -> io::Result<()
 /// materialized or online-only Cloud Files placeholder because reporting its
 /// name/state is safe; ordinary links and unknown reparse points are rejected.
 pub fn local_metadata_entry_exists(path: &Path) -> bool {
-    if validate_local_content_ancestors(path).is_err() {
+    local_metadata_entry_exists_with(path, inspect_path_identity)
+}
+
+/// [`local_metadata_entry_exists`] for a caller that asks about many entries below the same
+/// few folders: `inspect_folder` looks at each folder above the entry, so the caller can keep
+/// what one look said for the length of one pass. The entry itself is always looked at now.
+/// Never a permission to open anything: opening proves every folder again.
+pub fn local_metadata_entry_exists_with(
+    path: &Path,
+    inspect_folder: impl FnMut(&Path) -> FileIdentity,
+) -> bool {
+    if validate_local_content_ancestors_with(path, inspect_folder).is_err() {
         return false;
     }
     let Ok(_metadata) = fs::symlink_metadata(path) else {

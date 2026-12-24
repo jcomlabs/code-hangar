@@ -700,21 +700,52 @@ fn ensure_column(
     column: &str,
     ty: &str,
 ) -> Result<(), rusqlite::Error> {
-    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let exists = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|name| name == column);
-    if !exists {
-        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
+    let exists = || -> Result<bool, rusqlite::Error> {
+        let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(names.iter().any(|name| name == column))
+    };
+    if exists()? {
+        return Ok(());
     }
-    Ok(())
+    match conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}")) {
+        // Somebody else added it between the look and the change.
+        Err(_) if exists()? => Ok(()),
+        added => added,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two readers of a new list prepare the recovery tables at the same moment: both must
+    /// find them ready.
+    #[test]
+    fn two_at_once_prepare_the_tables_of_a_new_list() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..12 {
+            let path = dir.path().join(format!("{round}.sqlite3"));
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("PRAGMA journal_mode=WAL;")
+                .unwrap();
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let conn = Connection::open(&path).unwrap();
+                        conn.busy_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                        start.wait();
+                        ensure_journal_schema(&conn).unwrap();
+                    });
+                }
+            });
+        }
+    }
 
     fn table_exists(conn: &Connection, name: &str) -> bool {
         conn.query_row(

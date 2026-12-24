@@ -635,10 +635,10 @@ pub const AI_CLIENT_ACTIONS: &[AiAction] = &[
     read("projects_list_lite", "read_structure", "The projects this app may see, names and folders only (quicker)."),
     read("project_get", "read_structure", "One project's details. Args: projectId."),
     read("project_context_summary", "read_structure", "What a project is: README, run commands, manifests. The README's text and run commands read from manifests need read_body. Args: projectId."),
-    read("project_context_files", "read_structure", "A project's context files (AGENTS.md, CLAUDE.md and similar). Args: projectId."),
-    read("project_nav_tree", "read_structure", "A project's folder tree. Args: projectId."),
+    read("project_context_files", "read_structure", "A project's context files (AGENTS.md, CLAUDE.md and similar), the main ones first, at most 80; contextCount counts them all. Args: projectId."),
+    read("project_nav_tree", "read_structure", "A project's whole folder tree, up to 2,000 files and folders (for more, use project_nav_children). Args: projectId."),
     read("project_nav_children", "read_structure", "One folder's contents, page by page. Args: projectId, parentNavId?, limit?, offset?."),
-    read("project_nav_path", "read_structure", "The folders from a project's root to an item. Args: projectId, nodeId."),
+    read("project_nav_path", "read_structure", "The folders from a project's root to an item, each with its id (for parentNavId) and nodeId: gives you the ids of a path. Args: projectId, and nodeId or path (from the project's folder, such as docs/guide.md)."),
     read("project_git_status", "read_structure", "A project's Git state. Args: projectId."),
     read("projects_location_check", "read_structure", "Where each of this app's projects is now, as Refresh sees it: here, moved (with the new path), missing, or driveOff (its drive isn't connected). Reads only; nothing is followed or removed."),
     read("project_location_check", "read_structure", "Where one project is now, as Check again sees it. Reads only. Args: projectId."),
@@ -775,11 +775,11 @@ pub const AI_CLIENT_ACTIONS: &[AiAction] = &[
     change("investigate_folder", "read_structure", "Look at a folder on this PC without adding it to the projects: Code Hangar scans it on its own. Same folder rules as roots_add. Returns its investigationId and the scan's jobId; then investigation_report. Args: path."),
     read("investigation_report", "read_structure", "What a folder you asked Code Hangar to look at (investigate_folder) holds: files, size, Git. Args: investigationId (from investigate_folder)."),
     // What changed in your projects, and review marks.
-    read("project_git_change_set", "read_body", "The project's current Git changes, line by line. Private, protected and heavy files are left out. Not for a project with another project inside it that you weren't given. Args: projectId."),
-    read("project_session_change_set", "read_body", "The changes one AI conversation recorded in a project, compared with the files now. Only a conversation of your projects alone (see project_discovery_report's sessions). Args: projectId, path."),
-    read("project_recap", "read_body", "What changed in a project: current Git changes plus the AI conversations you name (your projects' alone). Args: projectId, sessionPaths."),
+    read("project_git_change_set", "read_body", "The project's current Git changes, line by line. Private, protected and heavy files are left out. Not for a project with another project inside it that you weren't given. A long answer is shortened, and its note says so. Args: projectId, filePath? (one file, whole, or one folder)."),
+    read("project_session_change_set", "read_body", "The changes one AI conversation recorded in a project, compared with the files now. Only a conversation of your projects alone (see project_discovery_report's sessions). A long answer is shortened, and its note says so. Args: projectId, path, filePath? (one file, whole, or one folder)."),
+    read("project_recap", "read_body", "What changed in a project: current Git changes plus the AI conversations you name (your projects' alone). A long answer is shortened, and its note says so. Args: projectId, sessionPaths, filePath? (one file, whole, or one folder)."),
     read("project_review_checkpoint", "read_structure", "When one of your projects was last marked as reviewed. Args: projectId."),
-    read("project_review_ledger", "read_body", "The changes saved from earlier reviews of a project (Git and its own AI conversations only). Args: projectId, limit? (at most 200)."),
+    read("project_review_ledger", "read_body", "The changes saved from earlier reviews of a project (Git and its own AI conversations only), newest first. A long answer is shortened, and each review's note says so. Args: projectId, limit? (20 if you don't say, at most 200; a larger one gives a longer answer), entryId? (one review), filePath? (one file or folder; with entryId, one file whole)."),
     change("mark_project_reviewed", "read_structure", "Ask the person to mark a project as reviewed now. Windows asks them, showing what the mark covers. Args: projectId."),
     change("project_review_receipt_export", "read_body", "Save a review summary of a project (counts only, no names or code) as a new file. Windows asks the person, showing where; an existing file is never replaced. Args: projectId, sessionPaths, scope (since|all), path (a new .html file, not in a Startup, Git, key or Windows folder)."),
     read("project_versions_summary", "read_structure", "The previous versions Code Hangar kept of your projects' files: counts and sizes."),
@@ -834,9 +834,9 @@ pub const AI_CLIENT_ACTIONS: &[AiAction] = &[
     // Every AI conversation the person sees in Code Hangar, under the same conditions: what
     // their conversation list shows now (ones without a project and agents' chats only when
     // they turned those on), with secrets and keys masked as Code Hangar masks them for them.
-    read("sessions_visible", "read_structure", "The AI conversations the person's conversation list in Code Hangar shows now (their titles need read_body). Args: limit? (at most 500)."),
+    read("sessions_visible", "read_structure", "The AI conversations the person's conversation list in Code Hangar shows now (their titles need read_body), newest first. Args: projectId? (only the ones linked to that project), limit? (at most 500)."),
     read("session_preview", "read_body", "The text of one AI conversation the person's list shows (sessions_visible), as Code Hangar shows it to them: the newest part, with passwords, keys and tokens it recognises masked. Args: path."),
-    read("session_change_set", "read_body", "The file changes one AI conversation the person's list shows recorded, with secrets masked. Args: path."),
+    read("session_change_set", "read_body", "The file changes one AI conversation the person's list shows recorded, with secrets masked. A long answer is shortened, and its note says so. Args: path, filePath? (one file, whole, or one folder)."),
     change("reveal_session_external", "read_structure", "Show one AI conversation's file (sessions_visible) in Windows File Explorer, for the person. Args: path."),
     // Files outside the projects (the Viewer): what the person can do there, with their rules.
     // Never a file in or around a folder in Code Hangar (use the project actions), Code
@@ -1538,6 +1538,14 @@ struct ProjectNodeArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NavPathArgs {
+    project_id: i64,
+    node_id: Option<i64>,
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NodeArgs {
     node_id: i64,
 }
@@ -1772,6 +1780,18 @@ pub(crate) fn call(
         call.args
     };
     let action = offered(&call.action)?;
+    call_action(state, db, agent, expected_authority_epoch, action, args)
+        .map_err(|error| with_the_arguments(action, error))
+}
+
+fn call_action(
+    state: &AppState,
+    db: &Db,
+    agent: &AutomationAgentSummary,
+    expected_authority_epoch: i64,
+    action: &'static AiAction,
+    args: Value,
+) -> Result<Value, String> {
     ensure_automation_scope(agent, action.scope)?;
     if ai_rule(action.name) == Some(AiRule::Private) {
         return call_private(
@@ -3050,8 +3070,24 @@ struct InvestigationArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProjectLimitArgs {
+struct GitChangesArgs {
     project_id: i64,
+    file_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LedgerArgs {
+    project_id: i64,
+    limit: Option<usize>,
+    entry_id: Option<i64>,
+    file_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VisibleSessionsArgs {
+    project_id: Option<i64>,
     limit: Option<usize>,
 }
 
@@ -3060,6 +3096,14 @@ struct ProjectLimitArgs {
 struct SessionChangeArgs {
     project_id: i64,
     path: String,
+    file_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VisibleSessionChangesArgs {
+    path: String,
+    file_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3068,6 +3112,7 @@ struct RecapArgs {
     project_id: i64,
     #[serde(default)]
     session_paths: Vec<String>,
+    file_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3555,7 +3600,8 @@ fn conversations_on_this_pc(
 ) -> Result<Vec<hangar_core::SessionDiscoveryCandidate>, String> {
     Ok(crate::project_session_inventory(
         state,
-        Some(0),
+        // Only the conversations are used, so no other found folder is measured.
+        Some(1),
         Some(5_000),
         Some(loose),
         Some(agents),
@@ -3777,12 +3823,16 @@ fn readable_sessions(
 ) -> Result<Vec<hangar_core::SessionDiscoveryCandidate>, String> {
     let sessions = conversations_on_this_pc(state, false, true)?;
     let roots = crate::registered_roots_for_state(state)?;
-    Ok(sessions
-        .into_iter()
-        .filter(|session| {
-            crate::automation_history_session_is_authorized(agent, project_id, session, &roots)
-        })
-        .collect())
+    // Asked again for every conversation, from the disk as it is now: each folder is proved once
+    // for this one pass, and nothing is kept for the next question.
+    Ok(hangar_discovery::with_identities_kept(|| {
+        sessions
+            .into_iter()
+            .filter(|session| {
+                crate::automation_history_session_is_authorized(agent, project_id, session, &roots)
+            })
+            .collect()
+    }))
 }
 
 /// Every conversation named is one the app may read for this project.
@@ -3886,23 +3936,20 @@ fn discovery_for_app(
         .collect();
     let roots = crate::registered_roots_for_state(state)?;
     let titles = crate::automation_may_read_contents(agent);
-    let sessions: Vec<Value> = report
-        .sessions
+    let own_projects_only = |session: &&hangar_core::SessionDiscoveryCandidate| {
+        session
+            .linked_registered_project_ids
+            .first()
+            .is_some_and(|project_id| {
+                crate::automation_history_session_is_authorized(agent, *project_id, session, &roots)
+            })
+    };
+    let readable: Vec<_> = hangar_discovery::with_identities_kept(|| {
+        let sessions = report.sessions.iter().filter(own_projects_only);
+        sessions.take(MOST_FOUND).collect()
+    });
+    let sessions: Vec<Value> = readable
         .iter()
-        .filter(|session| {
-            session
-                .linked_registered_project_ids
-                .first()
-                .is_some_and(|project_id| {
-                    crate::automation_history_session_is_authorized(
-                        agent,
-                        *project_id,
-                        session,
-                        &roots,
-                    )
-                })
-        })
-        .take(MOST_FOUND)
         .map(|session| {
             json!({
                 "path": session.path,
@@ -3923,12 +3970,11 @@ fn discovery_for_app(
     }))
 }
 
-/// Keep the first `limit` found folders of a cut-down discovery report.
+/// Keep the first `limit` found folders of a cut-down discovery report. `foundFolders` goes on
+/// saying how many there were.
 fn keep_first(found: &mut Value, key: &str, limit: usize) {
     if let Some(list) = found.get_mut(key).and_then(Value::as_array_mut) {
         list.truncate(limit);
-        let kept = list.len();
-        found["foundFolders"] = json!(kept);
     }
 }
 
@@ -4545,7 +4591,7 @@ fn run_action_now(
         }
         "projects_list_lite" => {
             let _: NoArgs = parse_automation_params(args)?;
-            let projects: Vec<_> = crate::projects_list_lite(state)?
+            let projects: Vec<_> = crate::projects_list_lite_current(state)?
                 .into_iter()
                 .filter(|project| agent.project_ids.contains(&project.id))
                 .collect();
@@ -4575,15 +4621,23 @@ fn run_action_now(
         "project_context_files" => {
             let args: ProjectArgs = parse_automation_params(args)?;
             ensure_automation_project(agent, args.project_id)?;
+            let project = crate::project_get(state, args.project_id)?
+                .ok_or_else(|| "That project is no longer in Code Hangar.".to_string())?;
+            // The main ones this app may see: a withheld project's docs never take their place.
             let files: Vec<_> = crate::project_context_files(state, args.project_id)?
                 .into_iter()
                 .filter(|file| not_shared_with_withheld(db, agent, file.node_id).is_ok())
+                .take(crate::CONTEXT_FILES_FOR_APPS)
                 .collect();
-            to_value(files)
+            Ok(json!({ "contextFiles": files, "contextCount": project.context_count }))
         }
         "project_nav_tree" => {
             let args: ProjectArgs = parse_automation_params(args)?;
             ensure_automation_project(agent, args.project_id)?;
+            let items = db.project_item_count(args.project_id).map_err(to_message)?;
+            if items > WHOLE_TREE_ITEMS {
+                return Err(format!("This project has {items} files and folders, too many for one answer. Go folder by folder with project_nav_children (parentNavId), or straight to one with project_nav_path (path). Nothing was read."));
+            }
             to_value(crate::project_nav_tree(state, args.project_id)?)
         }
         "project_nav_children" => {
@@ -4598,13 +4652,15 @@ fn run_action_now(
             )?)
         }
         "project_nav_path" => {
-            let args: ProjectNodeArgs = parse_automation_params(args)?;
-            ensure_automation_project_node(agent, db, args.project_id, args.node_id)?;
-            to_value(crate::project_nav_path(
-                state,
-                args.project_id,
-                args.node_id,
-            )?)
+            let args: NavPathArgs = parse_automation_params(args)?;
+            ensure_automation_project(agent, args.project_id)?;
+            let node_id = match (args.node_id, args.path.as_deref()) {
+                (Some(node_id), None) => node_id,
+                (None, Some(path)) => node_at_path(db, args.project_id, path)?,
+                _ => return Err("Give nodeId or path: one of the two.".to_string()),
+            };
+            ensure_automation_project_node(agent, db, args.project_id, node_id)?;
+            to_value(crate::project_nav_path(state, args.project_id, node_id)?)
         }
         "project_git_status" => {
             let args: ProjectArgs = parse_automation_params(args)?;
@@ -5519,7 +5575,8 @@ fn run_action_now(
                     signals: args.signals.unwrap_or_default(),
                     keyword: args.keyword,
                     include_partial: args.include_partial.unwrap_or(false),
-                    limit: args.limit.unwrap_or(50).clamp(1, 200),
+                    // All of them: the total must count only the ones this app may see.
+                    limit: usize::MAX,
                     include_fixture_projects: false,
                     performance_mode: None,
                 },
@@ -5531,6 +5588,9 @@ fn run_action_now(
                         .is_none_or(|node| not_shared_with_withheld(db, agent, node).is_ok())
             });
             found.total = found.candidates.len() as i64;
+            found
+                .candidates
+                .truncate(args.limit.unwrap_or(50).clamp(1, 200));
             to_value(found)
         }
         "read_lost_project_presets" => {
@@ -5593,7 +5653,7 @@ fn run_action_now(
         }
         // ---- What changed and review marks
         "project_git_change_set" => {
-            let args: ProjectArgs = parse_automation_params(args)?;
+            let args: GitChangesArgs = parse_automation_params(args)?;
             own_change_set(state, agent, args.project_id, &[], "git")?;
             let (change_set, _) = crate::project_review::project_recap_for_ai(
                 state,
@@ -5601,7 +5661,7 @@ fn run_action_now(
                 Vec::new(),
                 "git",
             )?;
-            to_value(change_set)
+            changes_answer(change_set, args.file_path.as_deref())
         }
         "project_session_change_set" => {
             let args: SessionChangeArgs = parse_automation_params(args)?;
@@ -5613,7 +5673,7 @@ fn run_action_now(
                 paths,
                 "session",
             )?;
-            to_value(change_set)
+            changes_answer(change_set, args.file_path.as_deref())
         }
         "project_recap" => {
             let args: RecapArgs = parse_automation_params(args)?;
@@ -5630,7 +5690,7 @@ fn run_action_now(
                 args.session_paths,
                 "combined",
             )?;
-            to_value(change_set)
+            changes_answer(change_set, args.file_path.as_deref())
         }
         "project_review_checkpoint" => {
             let args: ProjectArgs = parse_automation_params(args)?;
@@ -5646,7 +5706,7 @@ fn run_action_now(
             to_value(checkpoint)
         }
         "project_review_ledger" => {
-            let args: ProjectLimitArgs = parse_automation_params(args)?;
+            let args: LedgerArgs = parse_automation_params(args)?;
             whole_project(state, agent, args.project_id)?;
             let project = crate::project_get(state, args.project_id)?
                 .ok_or_else(|| "That project is no longer in Code Hangar.".to_string())?;
@@ -5655,9 +5715,15 @@ fn run_action_now(
             let mut entries = crate::project_review_ledger(
                 state,
                 args.project_id,
-                Some(args.limit.unwrap_or(50).clamp(1, 200)),
+                Some(match args.entry_id {
+                    Some(_) => 500,
+                    None => args.limit.unwrap_or(20).clamp(1, 200),
+                }),
             )?;
-            entries.retain(|entry| entry.project_id == args.project_id);
+            entries.retain(|entry| {
+                entry.project_id == args.project_id
+                    && args.entry_id.is_none_or(|entry_id| entry.id == entry_id)
+            });
             let from_git = |entry: &hangar_core::ReviewLedgerEntry| {
                 entry.source_ref.eq_ignore_ascii_case(&git_ref)
             };
@@ -5676,7 +5742,22 @@ fn run_action_now(
             });
             for entry in &mut entries {
                 withhold_text_from_app(&mut entry.change_set, root);
+                if let Some(path) = &args.file_path {
+                    keep_only(&mut entry.change_set, path);
+                }
             }
+            if args.file_path.is_some() {
+                entries.retain(|entry| !entry.change_set.files.is_empty());
+            }
+            let mut lists: Vec<_> = entries
+                .iter_mut()
+                .map(|entry| &mut entry.change_set)
+                .collect();
+            shorten_changes(
+                &mut lists,
+                args.file_path.is_some(),
+                "with entryId (one review) or filePath (one file or one folder)",
+            );
             to_value(entries)
         }
         "mark_project_reviewed" => {
@@ -5734,8 +5815,8 @@ fn run_action_now(
                 agent.project_ids.contains(&candidate.project_id)
                     && not_shared_with_withheld(db, agent, candidate.node_id).is_ok()
             });
-            found.candidates.truncate(wanted);
             found.total = found.candidates.len() as i64;
+            found.candidates.truncate(wanted);
             // Counted over the app's own projects only: the number for every project would
             // tell it how many projects it isn't shown.
             found.projects_not_checked = db
@@ -6159,9 +6240,17 @@ fn run_action_now(
         }
         // ---- AI conversations the person sees, as they see them
         "sessions_visible" => {
-            let args: LimitArgs = parse_automation_params(args)?;
+            let args: VisibleSessionsArgs = parse_automation_params(args)?;
+            if let Some(project_id) = args.project_id {
+                ensure_automation_project(agent, project_id)?;
+            }
             let titles = crate::automation_may_read_contents(agent);
-            let sessions = visible_sessions(state)?;
+            let mut sessions = visible_sessions(state)?;
+            if let Some(project_id) = args.project_id {
+                sessions
+                    .retain(|session| session.linked_registered_project_ids.contains(&project_id));
+            }
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.modified_ms));
             let total = sessions.len();
             let listed: Vec<Value> = sessions
                 .into_iter()
@@ -6190,10 +6279,11 @@ fn run_action_now(
             )?)
         }
         "session_change_set" => {
-            let args: PathArgs = parse_automation_params(args)?;
+            let args: VisibleSessionChangesArgs = parse_automation_params(args)?;
             let links = visible_session_links(state, &args.path)?;
             let change_set = crate::session_change_set(args.path)?;
-            to_value(app_safe_change_set(state, agent, &links, change_set)?)
+            let change_set = app_safe_change_set(state, agent, &links, change_set)?;
+            changes_answer(change_set, args.file_path.as_deref())
         }
         "reveal_session_external" => {
             let args: PathArgs = parse_automation_params(args)?;
@@ -6303,6 +6393,152 @@ fn run_action_now(
     }
 }
 
+/// The most files and folders `project_nav_tree` hands back at once.
+const WHOLE_TREE_ITEMS: i64 = 2_000;
+
+/// The item at a path given from the project's folder. Another letter case is accepted while it
+/// can only mean one item: Windows can keep `README.md` and `readme.md` apart in one folder.
+fn node_at_path(db: &Db, project_id: i64, path: &str) -> Result<i64, String> {
+    let path = path.trim().replace('\\', "/");
+    let path = path.trim_start_matches("./").trim_matches('/');
+    if let Some(node_id) = db
+        .nav_node_for_relative_path(project_id, path)
+        .map_err(to_message)?
+    {
+        return Ok(node_id);
+    }
+    match db
+        .nav_nodes_for_casefolded_relative_path(project_id, path)
+        .map_err(to_message)?
+        .as_slice()
+    {
+        [(node_id, _)] => Ok(*node_id),
+        [] => Err("Nothing at that path in this project's list. Give it from the project's folder, such as docs/guide.md; list_project_nav shows what is there.".to_string()),
+        _ => Err("Several items there differ only in upper and lower case. Give the path exactly as list_project_nav shows it.".to_string()),
+    }
+}
+
+/// About how long an answer with changes may be: what an AI app still shows its model in one
+/// answer. A longer one is put aside in a file, or drops the connection.
+const CHANGES_BYTES: usize = 40 * 1024;
+/// About what one list of changes takes besides its files.
+const CHANGES_HEAD_BYTES: usize = 1024;
+
+/// One list of changes as the answer to an AI app: only `file_path` (a file or a folder) when
+/// it names one, and no longer than the app can show.
+fn changes_answer(
+    mut change_set: hangar_core::SessionChangeSet,
+    file_path: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(path) = file_path {
+        keep_only(&mut change_set, path);
+    }
+    shorten_changes(
+        &mut [&mut change_set],
+        file_path.is_some(),
+        "with filePath (one file or one folder)",
+    );
+    to_value(change_set)
+}
+
+/// Keeps the changes of one file, or of the files in one folder, named as the list names them.
+fn keep_only(change_set: &mut hangar_core::SessionChangeSet, path: &str) {
+    let key = |path: &str| {
+        path.trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_lowercase()
+    };
+    let wanted = key(path);
+    if wanted.is_empty() {
+        return;
+    }
+    let folder = format!("{wanted}/");
+    change_set.files.retain(|file| {
+        let path = key(&file.path);
+        path == wanted || path.starts_with(&folder)
+    });
+}
+
+/// Cuts lists of changes to about [`CHANGES_BYTES`] in all. The names of a list's files come
+/// first, since an app needs them to ask for more, and then their lines, for as long as they
+/// fit. What was cut is said in the list's note, with `how` to get it. One file asked for by
+/// name comes whole.
+fn shorten_changes(
+    lists: &mut [&mut hangar_core::SessionChangeSet],
+    file_asked_for: bool,
+    how: &str,
+) {
+    if file_asked_for && lists.iter().map(|list| list.files.len()).sum::<usize>() == 1 {
+        return;
+    }
+    fn size(value: &impl Serialize) -> usize {
+        serde_json::to_vec(value).map_or(usize::MAX, |json| json.len())
+    }
+    // However many lists there are, half of the room names files: the newest list's first.
+    let mut left = CHANGES_BYTES
+        .saturating_sub(lists.len() * CHANGES_HEAD_BYTES)
+        .max(CHANGES_BYTES / 2);
+    for list in lists {
+        let files = list.files.len();
+        let lines: Vec<_> = list
+            .files
+            .iter_mut()
+            .map(|file| std::mem::take(&mut file.edits))
+            .collect();
+        let mut listed = 0;
+        for file in &list.files {
+            let needs = size(file);
+            if needs > left {
+                break;
+            }
+            left -= needs;
+            listed += 1;
+        }
+        list.files.truncate(listed);
+        let mut without_lines = 0;
+        for (file, edits) in list.files.iter_mut().zip(lines) {
+            let needs = size(&edits);
+            if needs <= left {
+                left -= needs;
+                file.edits = edits;
+            } else if !edits.is_empty() {
+                without_lines += 1;
+            }
+        }
+        if listed < files || without_lines > 0 {
+            list.coverage.note = format!(
+                "Shortened to fit one answer. Files changed: {files}; not listed here: {}; listed without their lines: {without_lines}. Ask for the rest {how}. {}",
+                files - listed,
+                list.coverage.note
+            );
+        }
+    }
+}
+
+/// A refused argument also says what the action takes, from its own help.
+fn with_the_arguments(action: &AiAction, error: String) -> String {
+    match action.help.split_once("Args: ") {
+        Some((_, takes)) if error.starts_with("Invalid request parameters") => {
+            format!("{error}. {} takes: {takes}", action.name)
+        }
+        None if error.starts_with("Invalid request parameters") => {
+            format!("{error}. {} takes no arguments.", action.name)
+        }
+        _ => error,
+    }
+}
+
+/// An action answered here by reading alone: it changes nothing, asks nobody and isn't handed
+/// to the running desktop. Such actions may be answered side by side.
+pub fn only_reads(name: &str) -> bool {
+    ai_rule(name) == Some(AiRule::Free)
+        && ai_action(name).is_some_and(|action| !acts(action))
+        && !ONLINE_ACTIONS.contains(&name)
+        && !DESKTOP_READS.contains(&name)
+}
+
 /// The actions an AI tool can use now, with their rule and arguments.
 pub(crate) fn list(agent: &AutomationAgentSummary) -> Value {
     let actions: Vec<Value> = AI_CLIENT_ACTIONS
@@ -6326,6 +6562,168 @@ pub(crate) fn list(agent: &AutomationAgentSummary) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_review_is_shortened_and_says_so() {
+        let file = |name: &str, text: usize| hangar_core::SessionFileChange {
+            path: name.to_string(),
+            edits: vec![hangar_core::SessionChangeEdit {
+                source: "test".to_string(),
+                summary: "x".repeat(text),
+                provenance: None,
+                confidence: None,
+                reality: None,
+                request: None,
+                hunks: Vec::new(),
+                added_lines: 1,
+                removed_lines: 0,
+            }],
+            added_lines: 1,
+            removed_lines: 0,
+            reality: None,
+            had_other_names: false,
+        };
+        let review = |files| hangar_core::SessionChangeSet {
+            path: "C:/chats/a.jsonl".to_string(),
+            source_kind: "test".to_string(),
+            coverage: hangar_core::SessionChangeCoverage {
+                level: "full".to_string(),
+                label: "All".to_string(),
+                note: "As saved.".to_string(),
+            },
+            files,
+            edit_count: 3,
+            added_lines: 3,
+            removed_lines: 0,
+            redacted_count: 0,
+            parsed_records: 3,
+            omitted_records: 0,
+        };
+        let edits = |list: &hangar_core::SessionChangeSet| -> Vec<usize> {
+            list.files.iter().map(|file| file.edits.len()).collect()
+        };
+        let short = review(vec![file("a", 100), file("b", 100)]);
+        let mut seen = short.clone();
+        super::shorten_changes(&mut [&mut seen], false, "here");
+        assert_eq!(seen, short);
+
+        // The large one keeps its name and counts; the small one after it still fits.
+        let long = review(vec![
+            file("docs/a.md", 100),
+            file("docs/large.md", 2 * super::CHANGES_BYTES),
+            file("b.md", 100),
+        ]);
+        let mut seen = long.clone();
+        super::shorten_changes(&mut [&mut seen], false, "with filePath");
+        assert_eq!(edits(&seen), [1, 0, 1]);
+        assert_eq!((seen.edit_count, seen.files[1].added_lines), (3, 1));
+        assert_eq!(
+            seen.coverage.note,
+            "Shortened to fit one answer. Files changed: 3; not listed here: 0; listed without their lines: 1. Ask for the rest with filePath. As saved."
+        );
+
+        // Asked for by name, in any spelling, that one file comes whole; a folder is shortened.
+        for name in ["docs/large.md", ".\\DOCS\\large.md"] {
+            let mut seen = long.clone();
+            super::keep_only(&mut seen, name);
+            super::shorten_changes(&mut [&mut seen], true, "with filePath");
+            assert_eq!(seen.files, [long.files[1].clone()], "{name}");
+            assert_eq!(seen.coverage.note, "As saved.", "{name}");
+        }
+        let mut seen = long.clone();
+        super::keep_only(&mut seen, "docs/");
+        super::shorten_changes(&mut [&mut seen], true, "with filePath");
+        assert_eq!(edits(&seen), [1, 0]);
+        super::keep_only(&mut seen, " ");
+        assert_eq!(seen.files.len(), 2);
+        super::keep_only(&mut seen, "doc");
+        assert!(seen.files.is_empty());
+
+        // More files than names fit, over two reviews: the newest first, and all are counted.
+        let many = review(
+            (0..400)
+                .map(|n| file(&format!("docs/{n:0>60}"), 100))
+                .collect(),
+        );
+        let (mut newest, mut older) = (many.clone(), many);
+        super::shorten_changes(&mut [&mut newest, &mut older], false, "here");
+        let listed = newest.files.len();
+        assert!((100..400).contains(&listed), "{listed}");
+        assert!(newest.coverage.note.contains(&format!(
+            "Files changed: 400; not listed here: {}; listed without their lines: {listed}.",
+            400 - listed
+        )));
+        assert!(older.files.is_empty());
+        assert!(older.coverage.note.contains("not listed here: 400;"));
+        let size = serde_json::to_string(&(newest, older)).unwrap().len();
+        assert!(size <= super::CHANGES_BYTES, "{size}");
+
+        // Asking for more reviews never tells less: the newest still name their files.
+        let mut reviews = vec![review(vec![file("docs/a.md", 100), file("b.md", 100)]); 200];
+        let mut lists: Vec<_> = reviews.iter_mut().collect();
+        super::shorten_changes(&mut lists, false, "here");
+        assert!(reviews[..40].iter().all(|review| review.files.len() == 2));
+    }
+
+    /// A large project's tree would be far too long an answer: it says how to go on instead.
+    #[test]
+    fn a_large_projects_tree_is_refused_and_says_what_to_use() {
+        let state = crate::AppState::memory().unwrap();
+        let db = state.db().unwrap();
+        let load = |root: &str, files: i64| -> i64 {
+            let files: Vec<_> = (0..files)
+                .map(|number| hangar_core::ScannedFile {
+                    absolute_path: format!("{root}/{number}.txt"),
+                    relative_path: format!("{number}.txt"),
+                    display_path: format!("{number}.txt"),
+                    display_name: format!("{number}.txt"),
+                    item_kind: "file".to_string(),
+                    is_markdown: false,
+                    is_context: false,
+                    is_sensitive: false,
+                    protected_level: None,
+                    child_count: 0,
+                    fully_scanned: true,
+                    collapse_default: false,
+                    scan_error: None,
+                    identity: None,
+                    body: None,
+                    body_unchanged: false,
+                })
+                .collect();
+            db.load_scanned_root(root, &files, None).unwrap();
+            db.project_id_for_root_path(root).unwrap().unwrap()
+        };
+        let whole = load("Z:/made-up/small", WHOLE_TREE_ITEMS);
+        let large = load("Z:/made-up/large", WHOLE_TREE_ITEMS + 1);
+        let agent = db
+            .automation_register(
+                "Tree app",
+                &crate::automation_token_hash("tree-app-token"),
+                &["read_structure".to_string()],
+                &[whole, large],
+            )
+            .unwrap();
+        let tree = |project_id: i64| {
+            run_action_now(
+                &state,
+                &db,
+                &agent,
+                0,
+                "project_nav_tree",
+                json!({ "projectId": project_id }),
+            )
+        };
+        assert_eq!(
+            tree(whole).unwrap().as_array().unwrap().len() as i64,
+            WHOLE_TREE_ITEMS
+        );
+        let refused = tree(large).unwrap_err();
+        assert!(
+            refused.contains("2001 files and folders") && refused.contains("project_nav_children"),
+            "{refused}"
+        );
+    }
 
     #[test]
     fn a_file_whose_other_names_cannot_be_counted_is_not_handed_over() {
@@ -7375,6 +7773,11 @@ mod tests {
             assert!(found["candidates"][0]["signals"][0].get("detail").is_none());
             // No count of what was left out (it would count the person's other projects).
             assert!(found.get("totalCandidates").is_none());
+            // Cut to fewer, it goes on saying how many it could have.
+            let mut cut = found.clone();
+            keep_first(&mut cut, "candidates", 0);
+            assert_eq!(cut["candidates"], serde_json::json!([]));
+            assert_eq!(cut["foundFolders"], 1);
             let sessions = found["sessions"].as_array().unwrap();
             assert!(sessions.len() <= 1, "{sessions:?}");
             for session in sessions {
@@ -7607,6 +8010,80 @@ mod tests {
         assert!(ai_export_path(&written(&plain), "html").is_ok());
         let error = ai_export_path(&written(&link), "html").unwrap_err();
         assert!(error.contains("sign-in keys"), "{error}");
+    }
+
+    /// Which conversations an app may read is asked from the disk for every question: when a
+    /// project's folder was replaced since the last one, the last answer counts for nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_replaced_project_folder_changes_the_next_answer_about_conversations() {
+        let scratch = hangar_test_fixtures::scratch::ScratchDir::in_root(
+            &std::env::temp_dir(),
+            "ch-ai-replaced-folder",
+        )
+        .unwrap();
+        let at = |name: &str| scratch.path().join(name);
+        for folder in [r"mine\src", r"theirs\src"] {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        let state = crate::AppState::memory().unwrap();
+        let [mine, theirs] = ["mine", "theirs"].map(|name| {
+            let root = crate::roots_add(&state, at(name).to_string_lossy().into_owned()).unwrap();
+            let db = state.db().unwrap();
+            db.project_id_for_root_path(&root.path).unwrap().unwrap()
+        });
+        let agent = AutomationAgentSummary {
+            id: 1,
+            name: "Test AI app".to_string(),
+            scopes: Vec::new(),
+            project_ids: vec![mine],
+            enabled: true,
+            created_at: String::new(),
+            last_seen_at: None,
+        };
+        let conversation = |name: &str, folder: &str| hangar_core::SessionDiscoveryCandidate {
+            path: name.to_string(),
+            display_name: name.to_string(),
+            source_kind: "test".to_string(),
+            source_label: "Test".to_string(),
+            session_kind: "chat".to_string(),
+            confidence: "high".to_string(),
+            linked_project_paths: vec![at(folder).to_string_lossy().into_owned()],
+            linked_registered_project_ids: vec![mine],
+            association: "registered_project".to_string(),
+            modified_ms: None,
+        };
+        // One worked in the project's own folder, written in other letters; one in a folder
+        // inside it.
+        made_up_conversations::set(vec![
+            conversation("whole", "MINE"),
+            conversation("inside", r"mine\src"),
+        ]);
+        let readable = |project| {
+            let sessions = readable_sessions(&state, &agent, project).unwrap();
+            let names = sessions.into_iter().map(|session| session.path);
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(readable(mine), ["whole", "inside"]);
+        assert!(readable(theirs).is_empty());
+
+        // The folder inside it now leads to a project this app wasn't given.
+        std::fs::remove_dir(at(r"mine\src")).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(at(r"mine\src"))
+            .arg(at(r"theirs\src"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(readable(mine), ["whole"]);
+
+        // The project's folder is gone, so nothing says "MINE" is the same one any more.
+        std::fs::rename(at("mine"), at("moved")).unwrap();
+        assert_eq!(readable(mine), ["inside"], "by its text alone");
+        std::fs::create_dir_all(at(r"mine\src")).unwrap();
+        assert_eq!(readable(mine), ["whole", "inside"]);
+        made_up_conversations::set(Vec::new());
     }
 
     /// Conversations: an app sees exactly what the person's conversation list shows, and its

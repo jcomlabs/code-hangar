@@ -1,62 +1,32 @@
 use hangar_core::{NavItem, QuickOpenResult};
+use std::collections::HashMap;
 
+/// Puts every item under its folder, each folder's by priority and then name. An item whose
+/// folder isn't in the list is left out.
 pub fn build_tree(mut items: Vec<NavItem>) -> Vec<NavItem> {
-    items.sort_by(|left, right| {
-        left.parent_nav_id
-            .cmp(&right.parent_nav_id)
-            .then(left.priority.cmp(&right.priority))
-            .then(
-                left.display_name
-                    .to_ascii_lowercase()
-                    .cmp(&right.display_name.to_ascii_lowercase()),
-            )
-    });
-
+    items.sort_by_cached_key(|item| (item.priority, item.display_name.to_ascii_lowercase()));
     let mut roots = Vec::new();
-    let mut pending = items;
-    let mut changed = true;
-
-    while changed && !pending.is_empty() {
-        changed = false;
-        let mut next = Vec::new();
-        for mut item in pending {
-            if let Some(parent_id) = item.parent_nav_id {
-                if attach_child(&mut roots, parent_id, item.clone()) {
-                    changed = true;
-                } else {
-                    next.push(item);
-                }
-            } else {
-                item.children = Vec::new();
-                roots.push(item);
-                changed = true;
-            }
+    // Grouped once: looking through the tree for each item's folder takes minutes in a
+    // project with a hundred thousand files.
+    let mut by_parent = HashMap::<i64, Vec<NavItem>>::new();
+    for mut item in items {
+        item.children = Vec::new();
+        match item.parent_nav_id {
+            Some(parent) => by_parent.entry(parent).or_default().push(item),
+            None => roots.push(item),
         }
-        pending = next;
     }
-
+    attach_children(&mut roots, &mut by_parent);
     roots
 }
 
-fn attach_child(items: &mut [NavItem], parent_id: i64, mut child: NavItem) -> bool {
+fn attach_children(items: &mut [NavItem], by_parent: &mut HashMap<i64, Vec<NavItem>>) {
     for item in items {
-        if item.id == parent_id {
-            child.children = Vec::new();
-            item.children.push(child);
-            item.children.sort_by(|left, right| {
-                left.priority.cmp(&right.priority).then(
-                    left.display_name
-                        .to_ascii_lowercase()
-                        .cmp(&right.display_name.to_ascii_lowercase()),
-                )
-            });
-            return true;
-        }
-        if attach_child(&mut item.children, parent_id, child.clone()) {
-            return true;
+        if let Some(children) = by_parent.remove(&item.id) {
+            item.children = children;
+            attach_children(&mut item.children, by_parent);
         }
     }
-    false
 }
 
 /// Reduces text to a search key: Unicode-aware lowercase with Latin diacritics
@@ -309,6 +279,64 @@ fn has_segment_sequence(segments: &[&str], needle: &[&str]) -> bool {
         && segments
             .windows(needle.len())
             .any(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+
+    fn item(id: i64, parent: Option<i64>, priority: i64, name: &str) -> NavItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "projectId": 1, "nodeId": null, "parentNavId": parent, "path": name,
+            "displayPath": name, "displayName": name, "itemKind": "file", "priority": priority,
+            "isContext": false, "isMarkdown": false, "isSensitive": false, "protectedLevel": null,
+            "childCount": 0, "fullyScanned": true, "collapseDefault": false, "scanError": null,
+            "aggregateApparentBytes": null, "aggregateAllocatedBytes": null,
+            "aggregatePhysicalBytes": null, "aggregateBytesPartial": false, "modifiedAt": null,
+            "children": []
+        }))
+        .unwrap()
+    }
+
+    fn shape(items: &[NavItem]) -> String {
+        items
+            .iter()
+            .map(|item| format!("{}({})", item.id, shape(&item.children)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn a_tree_puts_every_item_under_its_folder_in_order() {
+        // Children before their folder, letter case ignored, priority first; an item whose
+        // folder isn't there (or is itself) isn't shown.
+        let items = vec![
+            item(5, Some(2), 1, "b"),
+            item(6, Some(2), 1, "A"),
+            item(7, Some(2), 0, "z"),
+            item(2, Some(1), 1, "src"),
+            item(1, None, 1, "root"),
+            item(8, Some(99), 0, "lost"),
+            item(9, Some(9), 0, "itself"),
+            item(3, None, 0, "first"),
+        ];
+        assert_eq!(shape(&build_tree(items)), "3() 1(2(7() 6() 5()))");
+        // A large project's tree is put together in milliseconds, not by looking through all of
+        // it for each item.
+        let many: Vec<_> = (1..=30_000)
+            .map(|id| {
+                item(
+                    id,
+                    (id > 1).then_some(id / 50 + 1).filter(|at| *at < id),
+                    0,
+                    "x",
+                )
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        assert!(!build_tree(many).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
 }
 
 #[cfg(test)]

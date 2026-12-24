@@ -25,8 +25,8 @@ const block = view.slice(view.indexOf("function ScanSeenChanges"), view.indexOf(
 describe("files the scan saw, shown without a culprit", () => {
   it("is rendered by the recap, after the explained changes", () => {
     expect(block, "the unexplained-changes block is gone").toBeTruthy();
-    expect(view).toContain("<ScanSeenChanges projectId={projectId} />");
-    const render = view.indexOf("<ScanSeenChanges projectId={projectId} />");
+    expect(view).toContain("<ScanSeenChanges projectId={projectId} shownWith={changeSet} />");
+    const render = view.indexOf("<ScanSeenChanges projectId={projectId} shownWith={changeSet} />");
     expect(render).toBeGreaterThan(view.indexOf("<RecapChangeSet changeSet={changeSet} savedReview="));
   });
 

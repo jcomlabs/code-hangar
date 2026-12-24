@@ -1,7 +1,7 @@
 //! The deep levels of Search inside files: AI conversations, and "Search
 //! everything" (every file of the projects searched, every conversation and
-//! the databases among them). Nothing is indexed: files are read live, one at
-//! a time, on a background thread the person can stop at any moment. It can
+//! the databases among them). Nothing is indexed: files are read live, a few
+//! at a time, in the background, and the person can stop at any moment. It can
 //! take hours on a large catalog, so the screen says so first.
 //!
 //! Read-only throughout: files are opened without recalling online-only
@@ -11,9 +11,10 @@
 //! own data folder. Every snippet is masked like the conversation view does,
 //! on the whole line, before it is cut.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -396,7 +397,19 @@ fn json_unescape_lossy(line: &str) -> String {
 /// (a conversation file stores `C:\proj\src` as `C:\\proj\\src`).
 fn line_text_matches(line: &str, terms: &[String]) -> bool {
     line_matches(&line.to_lowercase(), terms)
-        || (line.contains('\\') && line_matches(&json_unescape_lossy(line).to_lowercase(), terms))
+        || (line.contains('\\')
+            && escapes_may_spell(line, terms)
+            && line_matches(&json_unescape_lossy(line).to_lowercase(), terms))
+}
+
+/// Whether reading a line's escapes back could give it a word it doesn't hold as written.
+/// Every escape reads back as one character, so only a word with such a character can appear
+/// that way, or any word when the line writes characters as `\uXXXX`. Reading the escapes of
+/// every line back is most of the time a search takes. (A Greek sigma's lower case depends on
+/// the letters beside it, so a word with one is always looked for both ways.)
+fn escapes_may_spell(line: &str, terms: &[String]) -> bool {
+    let from_an_escape = |c: char| matches!(c, '\\' | '"' | '/' | 'σ' | 'ς') || c.is_control();
+    terms.iter().any(|term| term.contains(from_an_escape)) || line.contains("\\u")
 }
 
 /// A short, readable piece of `line` around the first word. The whole line is
@@ -582,99 +595,143 @@ fn search_conversations(
     with_job(generation, |job| {
         job.phase = "Reading AI conversations".to_string()
     });
-    for session in report.sessions {
-        if stopped(generation) {
-            return Ok(());
-        }
-        if let Some(project_id) = request.project_id {
-            if !session.linked_registered_project_ids.contains(&project_id) {
-                continue;
-            }
-        }
-        let Ok((file, fragment)) = crate::resolve_allowed_session_file(&session.path) else {
-            skipped(generation);
-            continue;
-        };
-        let file_text = file.to_string_lossy();
-        if !filters.matches(&file_text, Some(&session.display_name))
-            || hangar_protect::is_sensitive_path(&file_text)
-            || hangar_protect::is_strong_protected_path(&file_text)
-        {
-            continue;
-        }
-        with_job(generation, |job| {
-            job.current = Some(session.display_name.clone());
-        });
-        let plain_extension = file
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                PLAIN_SESSION_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-            });
-        let mut found = None;
-        let mut match_bytes = None;
-        let mut read_plain = false;
-        if fragment.is_none() && plain_extension {
-            // A conversation file is read whole, however big, one line (one message) at a time.
-            match open_text_file(&file) {
-                Ok(Some(handle)) => {
-                    read_plain = true;
-                    match first_matching_line(handle, terms, generation) {
-                        Ok((line, bytes)) => {
-                            read_progress(generation, bytes);
-                            if line.is_some() {
-                                match_bytes = Some(bytes);
-                            }
-                            found = line.map(|(_, text)| text);
-                        }
-                        Err(_) => skipped(generation),
+    read_conversations(&report.sessions, request, filters, terms, generation);
+    Ok(())
+}
+
+/// Search several conversations at once. The results are shown in the list's order: each one
+/// waits until every conversation before it was read.
+fn read_conversations(
+    sessions: &[hangar_core::SessionDiscoveryCandidate],
+    request: &DeepSearchRequest,
+    filters: &FileFilters,
+    terms: &[String],
+    generation: u64,
+) {
+    let next = AtomicUsize::new(0);
+    let full = AtomicBool::new(false);
+    let shown = Mutex::new((0usize, BTreeMap::new()));
+    std::thread::scope(|scope| {
+        for _ in 0..FILE_READERS.min(sessions.len()) {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::SeqCst);
+                let Some(session) = sessions.get(index) else {
+                    return;
+                };
+                if stopped(generation) || full.load(Ordering::SeqCst) {
+                    return;
+                }
+                let found = search_conversation(session, request, filters, terms, generation);
+                let mut shown = shown
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (place, waiting) = &mut *shown;
+                waiting.insert(index, found);
+                while let Some(found) = waiting.remove(place) {
+                    *place += 1;
+                    if found.is_some_and(|(hit, file)| !push_hit(generation, hit, file)) {
+                        full.store(true, Ordering::SeqCst);
+                        return;
                     }
                 }
-                Ok(None) => {}
-                Err(_) => {
-                    skipped(generation);
-                    continue;
-                }
-            }
+            });
         }
-        if !read_plain {
-            // Conversations kept in a database or a binary file (Cursor, Hermes, OpenCode,
-            // Antigravity…): read the whole readable conversation the way the conversation
-            // view does; it refuses what it can't read as a conversation.
-            match crate::session_preview_window(session.path.clone(), false, None, true) {
-                Ok(preview) => {
-                    let text = preview.rendered_text.unwrap_or(preview.text);
-                    read_progress(generation, text.len() as u64);
-                    found = text
-                        .lines()
-                        .find(|line| {
-                            line_matches(&line.to_lowercase(), terms)
-                                && snippet_around(line, terms).is_some()
-                        })
-                        .map(str::to_string);
-                }
-                Err(_) => skipped(generation),
-            }
-        }
-        let Some(snippet) = found.and_then(|line| snippet_around(&line, terms)) else {
-            continue;
-        };
-        let hit = DeepSearchHit {
-            id: 0,
-            kind: "conversation".to_string(),
-            project_id: session.linked_registered_project_ids.first().copied(),
-            node_id: None,
-            title: session.display_name.clone(),
-            path: session.session_kind.clone(),
-            session_path: Some(session.path.clone()),
-            snippet,
-            match_bytes,
-        };
-        if !push_hit(generation, hit, file) {
-            return Ok(());
+    });
+}
+
+/// The result one conversation gives, and its file; `None` when it holds no match, is left out
+/// or can't be read.
+fn search_conversation(
+    session: &hangar_core::SessionDiscoveryCandidate,
+    request: &DeepSearchRequest,
+    filters: &FileFilters,
+    terms: &[String],
+    generation: u64,
+) -> Option<(DeepSearchHit, PathBuf)> {
+    if let Some(project_id) = request.project_id {
+        if !session.linked_registered_project_ids.contains(&project_id) {
+            return None;
         }
     }
-    Ok(())
+    let Ok((file, fragment)) = crate::resolve_allowed_session_file(&session.path) else {
+        skipped(generation);
+        return None;
+    };
+    let file_text = file.to_string_lossy();
+    if !filters.matches(&file_text, Some(&session.display_name))
+        || hangar_protect::is_sensitive_path(&file_text)
+        || hangar_protect::is_strong_protected_path(&file_text)
+    {
+        return None;
+    }
+    with_job(generation, |job| {
+        job.current = Some(session.display_name.clone());
+    });
+    let plain_extension = file
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            PLAIN_SESSION_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+        });
+    let mut found = None;
+    let mut match_bytes = None;
+    let mut read_plain = false;
+    if fragment.is_none() && plain_extension {
+        // A conversation file is read whole, however big, one line (one message) at a time.
+        match open_text_file(&file) {
+            Ok(Some(handle)) => {
+                read_plain = true;
+                match first_matching_line(handle, terms, generation) {
+                    Ok((line, bytes)) => {
+                        read_progress(generation, bytes);
+                        if line.is_some() {
+                            match_bytes = Some(bytes);
+                        }
+                        found = line.map(|(_, text)| text);
+                    }
+                    Err(_) => skipped(generation),
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                skipped(generation);
+                return None;
+            }
+        }
+    }
+    if !read_plain {
+        // Conversations kept in a database or a binary file (Cursor, Hermes, OpenCode,
+        // Antigravity…): read the whole readable conversation the way the conversation
+        // view does; it refuses what it can't read as a conversation.
+        match crate::session_preview_for_search(session.path.clone(), || stopped(generation))? {
+            Ok(preview) if crate::session_preview_is_unread(&preview) => skipped(generation),
+            Ok(preview) => {
+                let text = preview.rendered_text.unwrap_or(preview.text);
+                read_progress(generation, text.len() as u64);
+                found = text
+                    .lines()
+                    .find(|line| {
+                        line_matches(&line.to_lowercase(), terms)
+                            && snippet_around(line, terms).is_some()
+                    })
+                    .map(str::to_string);
+            }
+            Err(_) => skipped(generation),
+        }
+    }
+    let snippet = found.and_then(|line| snippet_around(&line, terms))?;
+    let hit = DeepSearchHit {
+        id: 0,
+        kind: "conversation".to_string(),
+        project_id: session.linked_registered_project_ids.first().copied(),
+        node_id: None,
+        title: session.display_name.clone(),
+        path: session.session_kind.clone(),
+        session_path: Some(session.path.clone()),
+        snippet,
+        match_bytes,
+    };
+    Some((hit, file))
 }
 
 // ----------------------------------------------------------- project files
@@ -723,7 +780,7 @@ fn search_project_files(
     Ok(())
 }
 
-/// How many files are read at the same time in "Search everything".
+/// How many files, or conversations, are read at the same time.
 const FILE_READERS: usize = 8;
 
 /// Kinds of file that hold no text worth searching (images, media, archives,
@@ -1458,6 +1515,59 @@ mod tests {
         assert!(!snippet.contains(r"src\\backend"), "{snippet}");
     }
 
+    /// Leaving out the second reading of a line's escapes never changes the answer.
+    #[test]
+    fn escapes_are_read_back_whenever_they_could_make_a_match() {
+        let lines = [
+            r#"{"text":"C:\\proj\\tests\\new.ts"}"#,
+            r#"{"text":"one\ntwo\tthree \"four\" five\/six"}"#,
+            r#"{"text":"caf\u00e9 \u0066our mar\u006dalade"}"#,
+            r#"{"text":"ΣΑΣ\tΣ ΟΔΟΣ\"Σ\tΑΣ"}"#,
+            r#"{"text":"a\\nb a\nb \x \"}"#,
+            "plain words, no escapes: four five/six",
+        ];
+        let words = [
+            r"proj\tests",
+            r"proj\\tests",
+            "new",
+            "nnew",
+            "ests",
+            "two",
+            "ntwo",
+            "\"four\"",
+            "four",
+            "five/six",
+            "café",
+            "marmalade",
+            "σας",
+            "σ οδος",
+            "σ",
+            "ς",
+            "nb",
+            "a\nb",
+            "a",
+            "x",
+            "\\",
+            "\\\\",
+            "u00e9",
+            "four five",
+        ];
+        for line in lines {
+            for first in words {
+                for second in words {
+                    let terms = [first, second].map(str::to_lowercase);
+                    let both_readings = line_matches(&line.to_lowercase(), &terms)
+                        || line_matches(&json_unescape_lossy(line).to_lowercase(), &terms);
+                    assert_eq!(
+                        line_text_matches(line, &terms),
+                        both_readings,
+                        "{line} {terms:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_windows_path_is_found_in_a_json_conversation_line() {
         let line = serde_json::to_string(&serde_json::json!({
@@ -1649,6 +1759,214 @@ mod tests {
         assert!(!FileFilters::new(None, Some("sessions")).matches(path, title));
         assert!(!FileFilters::new(None, Some("missing")).matches(path, title));
         assert!(FileFilters::new(Some(" "), None).matches(path, title));
+    }
+
+    /// Made-up conversation stores of two apps, in place of this PC's: a folder of files (Oh My
+    /// Pi) and one database (OpenCode).
+    struct MadeUpStores {
+        dir: tempfile::TempDir,
+        before: [(&'static str, Option<std::ffi::OsString>); 2],
+    }
+
+    impl MadeUpStores {
+        /// The caller holds `JOB_TESTS`: the places come from this process's environment.
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let before = [("PI_CODING_AGENT_DIR", "pi"), ("XDG_DATA_HOME", "share")].map(
+                |(name, folder)| {
+                    let before = std::env::var_os(name);
+                    std::env::set_var(name, dir.path().join(folder));
+                    (name, before)
+                },
+            );
+            std::fs::create_dir_all(dir.path().join("pi/sessions")).unwrap();
+            std::fs::create_dir_all(dir.path().join("share/opencode")).unwrap();
+            Self { dir, before }
+        }
+
+        fn file(&self, name: &str, text: &[u8]) -> hangar_core::SessionDiscoveryCandidate {
+            let path = self.dir.path().join("pi/sessions").join(name);
+            std::fs::write(&path, text).unwrap();
+            conversation(&path.to_string_lossy())
+        }
+
+        /// Conversations of one database, each with one message. It is left as OpenCode leaves
+        /// it: in WAL mode, so every first open of it takes a lock the others wait for.
+        fn database(&self, texts: &[String]) -> Vec<hangar_core::SessionDiscoveryCandidate> {
+            let path = self.dir.path().join("share/opencode/opencode.db");
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE session(id TEXT PRIMARY KEY);
+                 CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part(id TEXT, message_id TEXT, time_created INTEGER, data TEXT);",
+            )
+            .unwrap();
+            for (index, text) in texts.iter().enumerate() {
+                let part = serde_json::json!({ "type": "text", "text": text }).to_string();
+                conn.execute(
+                    "INSERT INTO message VALUES (?1, ?1, 1, '{\"role\":\"user\"}')",
+                    [index.to_string()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO part VALUES (?1, ?1, 1, ?2)",
+                    [index.to_string(), part],
+                )
+                .unwrap();
+            }
+            let path = path.to_string_lossy();
+            let reference = |index| conversation(&format!("{path}#opencode-session={index}"));
+            (0..texts.len()).map(reference).collect()
+        }
+    }
+
+    impl Drop for MadeUpStores {
+        fn drop(&mut self) {
+            for (name, before) in &self.before {
+                match before {
+                    Some(before) => std::env::set_var(name, before),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    fn conversation(path: &str) -> hangar_core::SessionDiscoveryCandidate {
+        hangar_core::SessionDiscoveryCandidate {
+            path: path.to_string(),
+            display_name: "A made-up conversation".to_string(),
+            source_kind: "test".to_string(),
+            source_label: "Test".to_string(),
+            session_kind: "chat".to_string(),
+            confidence: "high".to_string(),
+            linked_project_paths: Vec::new(),
+            linked_registered_project_ids: Vec::new(),
+            association: "loose_session".to_string(),
+            modified_ms: None,
+        }
+    }
+
+    fn read_made_up(
+        conversations: &[hangar_core::SessionDiscoveryCandidate],
+        query: &str,
+    ) -> DeepSearchStatus {
+        fresh_job(0);
+        let request = DeepSearchRequest {
+            query: query.to_string(),
+            project_id: None,
+            everything: false,
+            include_generated: false,
+        };
+        let filters = FileFilters::default();
+        read_conversations(conversations, &request, &filters, &terms(query), 0);
+        deep_search_status("deep-test-0", 0).unwrap()
+    }
+
+    /// Several readers, and still the same results in the list's order: a long conversation
+    /// first, and many in one database, which only one reader opens at a time.
+    #[test]
+    fn conversations_read_at_once_are_all_found_in_the_lists_order() {
+        let _turn = JOB_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stores = MadeUpStores::new();
+        let mut long = "{\"text\":\"nothing here\"}\n".repeat(200_000);
+        long.push_str("{\"text\":\"zebra42 at the very end\"}\n");
+        let mut list = vec![stores.file("long.jsonl", long.as_bytes())];
+        let texts: Vec<String> = (0..40)
+            .map(|index| format!("zebra42 number {index}"))
+            .collect();
+        for (index, kept_in_database) in stores.database(&texts).into_iter().enumerate() {
+            list.push(kept_in_database);
+            let word = if index % 4 == 0 { "giraffe" } else { "zebra42" };
+            let line = format!("{{\"text\":\"{word} in file {index}\"}}\n");
+            list.push(stores.file(&format!("short-{index}.jsonl"), line.as_bytes()));
+        }
+        let status = read_made_up(&list, "zebra42");
+        let found: Vec<_> = status
+            .hits
+            .iter()
+            .map(|hit| hit.session_path.clone().unwrap())
+            .collect();
+        let expected: Vec<_> = list
+            .iter()
+            .filter(|session| {
+                let name = session.path.rsplit("short-").next().unwrap();
+                let short = name
+                    .strip_suffix(".jsonl")
+                    .and_then(|n| n.parse::<usize>().ok());
+                short.is_none_or(|index| index % 4 != 0)
+            })
+            .map(|session| session.path.clone())
+            .collect();
+        assert_eq!(found, expected);
+        assert_eq!((status.skipped_files, status.files_read), (0, 81));
+    }
+
+    /// A conversation that can't be read is counted as skipped. The note shown in its place is
+    /// not its text, so the note's words find nothing.
+    #[test]
+    fn a_conversation_that_cannot_be_read_counts_as_skipped() {
+        let _turn = JOB_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stores = MadeUpStores::new();
+        let mut list = stores.database(&["the conversation itself".to_string()]);
+        // A database this version can't read, and a file in a format it doesn't know.
+        let database = stores.dir.path().join("share/opencode/opencode.db");
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        conn.execute_batch("ALTER TABLE part RENAME COLUMN data TO content")
+            .unwrap();
+        drop(conn);
+        list.push(stores.file("binary.pb", b"\x0a\x12\0\0the conversation itself"));
+        for session in &list {
+            let shown = crate::session_preview(session.path.clone(), false).unwrap();
+            assert!(shown.text.contains("The conversation itself is unchanged"));
+        }
+        let status = read_made_up(&list, "conversation itself");
+        assert_eq!(status.hits, Vec::new());
+        assert_eq!((status.skipped_files, status.files_read), (2, 0));
+    }
+
+    /// The conversation view, a search and AI apps all read a conversation through the same
+    /// function, which lets one reader at a time into each file.
+    #[test]
+    fn one_reader_at_a_time_for_each_conversation_file() {
+        let _turn = JOB_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stores = MadeUpStores::new();
+        let kept = stores.database(&["first".to_string(), "second".to_string()]);
+        let plain = stores.file("plain.jsonl", b"{\"text\":\"third\"}\n");
+        let read = |session: &hangar_core::SessionDiscoveryCandidate| {
+            crate::session_preview_window(session.path.clone(), false, None, true)
+                .unwrap()
+                .text
+        };
+        let (file, _) = crate::resolve_allowed_session_file(&kept[0].path).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reading = crate::ConversationFileTurn::wait_for(&file, || false);
+            scope.spawn(|| {
+                let _app = hangar_core::AiCausedQuestions::begin_for_app("Test");
+                sent.send(read(&kept[1])).unwrap()
+            });
+            assert!(
+                received.recv_timeout(Duration::from_millis(600)).is_err(),
+                "another conversation of the same database waits"
+            );
+            assert!(read(&plain).contains("third"), "another file doesn't");
+            // The person doesn't queue behind them.
+            let asked = Instant::now();
+            assert!(read(&kept[0]).contains("first"));
+            assert!(asked.elapsed() < Duration::from_secs(10));
+            // A search that is stopped while it waits reads nothing.
+            assert!(crate::session_preview_for_search(kept[0].path.clone(), || true).is_none());
+            drop(reading);
+            let text = received.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert!(text.contains("second"), "{text}");
+        });
     }
 
     #[test]

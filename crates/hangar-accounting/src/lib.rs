@@ -7,7 +7,7 @@
 //! moved or deleted — these numbers only describe what a future backup,
 //! quarantine/move, or delete operation could recover.
 use hangar_core::{RecoverableBytes, RecoverableSummary, SharedAsset, SharedAssetRef};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -97,6 +97,15 @@ struct OwnershipFacts {
     shared_cache: bool,
 }
 
+/// Up to this many files, the links and hard links of each one are looked up through the
+/// indexes. Above it, one pass over the whole list is quicker.
+const LOOK_UP_EACH_UP_TO: usize = 25_000;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LOOK_UP_EACH_UP_TO: std::cell::Cell<usize> = const { std::cell::Cell::new(LOOK_UP_EACH_UP_TO) };
+}
+
 pub fn project_recoverable_summary(
     conn: &Connection,
     project_id: i64,
@@ -161,10 +170,15 @@ fn recoverable_for_target_checked(
                 *acc.entry(candidate.identity_key.as_str()).or_default() += 1;
                 acc
             });
-    let referrers_by_node = referrer_projects_by_node(conn, cancel)?;
+    let referrers_by_node = referrer_projects_by_node(conn, &target_node_ids, cancel)?;
     check_cancelled(cancel)?;
-    let external_refs_by_identity =
-        external_identity_refs_by_key(conn, &identity_counts, scope.project_id, cancel)?;
+    let external_refs_by_identity = external_identity_refs_by_key(
+        conn,
+        &target_node_ids,
+        &identity_counts,
+        scope.project_id,
+        cancel,
+    )?;
 
     let mut ownership_facts = Vec::with_capacity(candidates.len());
     for (index, candidate) in candidates.iter().enumerate() {
@@ -510,47 +524,46 @@ fn load_candidates(
     cancel: Option<&AtomicBool>,
 ) -> AccountingCalcResult<Vec<AccountingCandidate>> {
     check_cancelled(cancel)?;
+    let (own_rows, of) = match scope.nav_id {
+        Some(nav_id) => (
+            "SELECT id FROM nav_item WHERE id = ?1
+             UNION ALL
+             SELECT child.id
+             FROM nav_item child
+             JOIN mine parent ON child.parent_nav_id = parent.id",
+            nav_id,
+        ),
+        None => (
+            "SELECT id FROM nav_item WHERE project_id = ?1",
+            scope.project_id,
+        ),
+    };
+    // The ids first and in order: reading the rows in the order they are stored, not in the
+    // order of an index, is several times quicker on a large project.
+    let mut stmt = conn.prepare(&format!(
+        "WITH RECURSIVE mine(id) AS ({own_rows}),
+         in_order(id) AS MATERIALIZED (SELECT id FROM mine ORDER BY id)
+         SELECT ni.id, ni.node_id, ni.project_id, ni.path, ni.display_name, ni.item_kind,
+                ni.is_sensitive, ni.protected_level, ni.fully_scanned, ni.scan_error,
+                ni.aggregate_bytes_partial, COALESCE(n.size_apparent, 0),
+                n.size_allocated, n.volume_id, n.inode_key, n.link_count,
+                n.is_reparse, n.reparse_kind
+         FROM in_order
+         CROSS JOIN nav_item ni ON ni.id = in_order.id
+         CROSS JOIN node n ON n.id = ni.node_id
+         WHERE ni.node_id IS NOT NULL
+           AND n.present = 1"
+    ))?;
+    let rows = stmt.query_map(params![of], candidate_from_row)?;
+    let mut candidates = collect_candidates(rows, cancel)?;
+    // A project's files come shortest path first, those of a folder in the order they were
+    // added to the list. The plan keeps the first paths, so the order is part of the answer.
     match scope.nav_id {
-        Some(nav_id) => {
-            let mut stmt = conn.prepare(
-                "WITH RECURSIVE subtree(id) AS (
-                   SELECT id FROM nav_item WHERE id = ?1
-                   UNION ALL
-                   SELECT child.id
-                   FROM nav_item child
-                   JOIN subtree parent ON child.parent_nav_id = parent.id
-                 )
-                 SELECT ni.id, ni.node_id, ni.project_id, ni.path, ni.display_name, ni.item_kind,
-                        ni.is_sensitive, ni.protected_level, ni.fully_scanned, ni.scan_error,
-                        ni.aggregate_bytes_partial, COALESCE(n.size_apparent, 0),
-                        n.size_allocated, n.volume_id, n.inode_key, n.link_count,
-                        n.is_reparse, n.reparse_kind
-                 FROM nav_item ni
-                 JOIN subtree st ON st.id = ni.id
-                 JOIN node n ON n.id = ni.node_id
-                 WHERE ni.node_id IS NOT NULL
-                   AND n.present = 1",
-            )?;
-            let rows = stmt.query_map(params![nav_id], candidate_from_row)?;
-            collect_candidates(rows, cancel)
-        }
-        None => {
-            let mut stmt = conn.prepare(
-                "SELECT ni.id, ni.node_id, ni.project_id, ni.path, ni.display_name, ni.item_kind,
-                        ni.is_sensitive, ni.protected_level, ni.fully_scanned, ni.scan_error,
-                        ni.aggregate_bytes_partial, COALESCE(n.size_apparent, 0),
-                        n.size_allocated, n.volume_id, n.inode_key, n.link_count,
-                        n.is_reparse, n.reparse_kind
-                 FROM nav_item ni
-                 JOIN node n ON n.id = ni.node_id
-                 WHERE ni.project_id = ?1
-                   AND ni.node_id IS NOT NULL
-                   AND n.present = 1",
-            )?;
-            let rows = stmt.query_map(params![scope.project_id], candidate_from_row)?;
-            collect_candidates(rows, cancel)
-        }
+        Some(_) => candidates.sort_unstable_by_key(|candidate| candidate.nav_id),
+        None => candidates
+            .sort_by_cached_key(|candidate| (candidate.path.chars().count(), candidate.nav_id)),
     }
+    Ok(candidates)
 }
 
 fn candidate_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountingCandidate> {
@@ -683,20 +696,27 @@ fn referrer_projects(
 
 fn referrer_projects_by_node(
     conn: &Connection,
+    target_node_ids: &HashSet<i64>,
     cancel: Option<&AtomicBool>,
 ) -> AccountingCalcResult<HashMap<i64, Vec<ProjectRef>>> {
     check_cancelled(cancel)?;
-    let mut stmt = conn.prepare(
+    let asked = ids_to_look_up(target_node_ids);
+    let from = if asked.is_some() {
+        "json_each(?1) mine CROSS JOIN edge e ON e.target_node_id = mine.value"
+    } else {
+        "edge e NOT INDEXED"
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.target_node_id, src_nav.project_id,
                 COALESCE(project.name, src_nav.project_id),
                 COUNT(DISTINCT e.source_nav_id)
-         FROM edge e
-         JOIN nav_item src_nav ON src_nav.id = e.source_nav_id
-         JOIN node project ON project.id = src_nav.project_id
+         FROM {from}
+         CROSS JOIN nav_item src_nav ON src_nav.id = e.source_nav_id
+         CROSS JOIN node project ON project.id = src_nav.project_id
          WHERE e.kind IN ('markdown_links_to', 'workflow_references_model', 'depends_on', 'referenced_by', 'stored_in', 'configured_in', 'generated_by')
-         GROUP BY e.target_node_id, src_nav.project_id, project.name",
-    )?;
-    let rows = stmt.query_map([], |row| {
+         GROUP BY e.target_node_id, src_nav.project_id, project.name"
+    ))?;
+    let rows = stmt.query_map(params_from_iter(asked), |row| {
         Ok((
             row.get::<_, i64>(0)?,
             ProjectRef {
@@ -717,8 +737,26 @@ fn referrer_projects_by_node(
     Ok(by_node)
 }
 
+/// The node ids of a small target as a list one statement looks up; `None` for a large one,
+/// where the statement reads the whole table once instead.
+fn ids_to_look_up(ids: &HashSet<i64>) -> Option<String> {
+    #[cfg(not(test))]
+    let limit = LOOK_UP_EACH_UP_TO;
+    #[cfg(test)]
+    let limit = TEST_LOOK_UP_EACH_UP_TO.get();
+    (ids.len() <= limit).then(|| {
+        let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>();
+        format!("[{}]", ids.join(","))
+    })
+}
+
+/// The other projects that hold the same file object (volume and file id) as one of the
+/// target's files. Another project can only do that through a second node with that identity
+/// or through a second membership of the same node, and an index answers both: the shared
+/// file objects are found without reading every file of every other project.
 fn external_identity_refs_by_key(
     conn: &Connection,
+    target_node_ids: &HashSet<i64>,
     identity_counts: &HashMap<&str, u64>,
     target_project_id: i64,
     cancel: Option<&AtomicBool>,
@@ -727,16 +765,41 @@ fn external_identity_refs_by_key(
     if identity_counts.keys().all(|key| !key.starts_with("inode:")) {
         return Ok(HashMap::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT other_node.volume_id, other_node.inode_key, other.project_id, COALESCE(project.name, other.project_id)
-         FROM nav_item other
-         JOIN node other_node ON other_node.id = other.node_id
-         JOIN node project ON project.id = other.project_id
+    let asked = ids_to_look_up(target_node_ids);
+    let shared = if asked.is_some() {
+        // Each file object once: a target can hold thousands of names of the same one.
+        "SELECT same.id
+         FROM (SELECT DISTINCT own.volume_id, own.inode_key
+               FROM json_each(?2) mine
+               CROSS JOIN node own ON own.id = mine.value) held
+         CROSS JOIN node same
+           ON same.volume_id = held.volume_id AND same.inode_key = held.inode_key"
+    } else {
+        "SELECT same.id
+         FROM (SELECT volume_id, inode_key FROM node
+               WHERE volume_id IS NOT NULL AND inode_key IS NOT NULL
+               GROUP BY volume_id, inode_key HAVING COUNT(*) > 1) twice
+         CROSS JOIN node same
+           ON same.volume_id = twice.volume_id AND same.inode_key = twice.inode_key
+         UNION
+         SELECT node_id FROM nav_item
+         WHERE node_id IS NOT NULL
+         GROUP BY node_id HAVING COUNT(*) > 1"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "WITH shared(id) AS ({shared})
+         SELECT other_node.volume_id, other_node.inode_key, other.project_id, COALESCE(project.name, other.project_id)
+         FROM shared
+         CROSS JOIN node other_node ON other_node.id = shared.id
+         CROSS JOIN nav_item other ON other.node_id = other_node.id
+         CROSS JOIN node project ON project.id = other.project_id
          WHERE other_node.volume_id IS NOT NULL
            AND other_node.inode_key IS NOT NULL
-           AND other.project_id <> ?1",
-    )?;
-    let rows = stmt.query_map(params![target_project_id], |row| {
+           AND other.project_id <> ?1
+         ORDER BY other.id"
+    ))?;
+    let bound = std::iter::once(Value::from(target_project_id)).chain(asked.map(Value::from));
+    let rows = stmt.query_map(params_from_iter(bound), |row| {
         let volume_id = row.get::<_, String>(0)?;
         let inode_key = row.get::<_, String>(1)?;
         Ok((
@@ -814,17 +877,25 @@ fn orphaned_assets_on_removal(
     if target_nav_ids.is_empty() || target_node_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT e.source_nav_id, dst_nav.id, dst_nav.node_id, dst_nav.project_id, dst_nav.path,
+    let asked = ids_to_look_up(target_nav_ids);
+    let from = if asked.is_some() {
+        "json_each(?2) mine
+         CROSS JOIN nav_item src_nav ON src_nav.id = mine.value
+         CROSS JOIN edge e ON e.source_nav_id = src_nav.id"
+    } else {
+        "edge e NOT INDEXED
+         CROSS JOIN nav_item src_nav ON src_nav.id = e.source_nav_id"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.source_nav_id, dst_nav.id, dst_nav.node_id, dst_nav.project_id, dst_nav.path,
                 dst_nav.display_name, dst_nav.item_kind, dst_nav.is_sensitive,
                 dst_nav.protected_level, dst_nav.fully_scanned, dst_nav.scan_error,
                 dst_nav.aggregate_bytes_partial, COALESCE(dst_node.size_apparent, 0),
                 dst_node.size_allocated, dst_node.volume_id, dst_node.inode_key,
                 dst_node.link_count, dst_node.is_reparse, dst_node.reparse_kind
-         FROM edge e
-         JOIN nav_item src_nav ON src_nav.id = e.source_nav_id
-         JOIN node dst_node ON dst_node.id = e.target_node_id
-         JOIN nav_item dst_nav
+         FROM {from}
+         CROSS JOIN node dst_node ON dst_node.id = e.target_node_id
+         CROSS JOIN nav_item dst_nav
            ON dst_nav.id = COALESCE(
                 e.matched_target_nav_id,
                 (
@@ -841,9 +912,11 @@ fn orphaned_assets_on_removal(
            AND dst_nav.node_id IS NOT NULL
            AND dst_node.present = 1
            AND dst_nav.project_id <> ?1
-           AND e.kind IN ('markdown_links_to', 'workflow_references_model', 'depends_on', 'referenced_by', 'stored_in', 'configured_in', 'generated_by')",
-    )?;
-    let rows = stmt.query_map(params![scope.project_id], |row| {
+           AND e.kind IN ('markdown_links_to', 'workflow_references_model', 'depends_on', 'referenced_by', 'stored_in', 'configured_in', 'generated_by')
+         ORDER BY length(src_nav.path), src_nav.id, e.kind, e.id"
+    ))?;
+    let bound = std::iter::once(Value::from(scope.project_id)).chain(asked.map(Value::from));
+    let rows = stmt.query_map(params_from_iter(bound), |row| {
         let nav_id = row.get::<_, i64>(1)?;
         let node_id = row.get::<_, i64>(2)?;
         let size_apparent = row.get::<_, i64>(12)?.max(0) as u64;
@@ -882,13 +955,16 @@ fn orphaned_assets_on_removal(
             },
         ))
     })?;
+    let mut seen = HashSet::new();
     let mut values = Vec::new();
     for (index, row) in rows.enumerate() {
         if index % 512 == 0 {
             check_cancelled(cancel)?;
         }
         let (source_nav_id, candidate) = row?;
-        if !target_nav_ids.contains(&source_nav_id) {
+        if !target_nav_ids.contains(&source_nav_id)
+            || !seen.insert((source_nav_id, candidate.nav_id))
+        {
             continue;
         }
         let refs = referrer_projects(conn, candidate.node_id, cancel)?;
@@ -1192,6 +1268,177 @@ mod tests {
             orphaned > 0,
             "the asset only target.md links to counts elsewhere"
         );
+    }
+
+    #[test]
+    fn looking_up_each_file_and_one_pass_over_the_list_give_the_same_answer() {
+        let conn = test_conn();
+        for (id, name) in [(1, "one"), (2, "two"), (3, "three")] {
+            insert_project(&conn, id, name);
+        }
+        insert_file(&conn, 10, 100, 1, "docs/target.md", 50, "target");
+        insert_file(&conn, 11, 101, 1, "hard-linked.bin", 60, "hard");
+        insert_file(&conn, 12, 102, 1, "listed-twice.bin", 70, "twice");
+        insert_file(&conn, 13, 103, 1, "café-menü.bin", 80, "linked");
+        insert_file(&conn, 14, 104, 1, "a.md", 90, "own");
+        insert_file(&conn, 15, 105, 1, "hard-linked-too.bin", 60, "hard");
+        // The same file object under another name in two other projects.
+        insert_file(&conn, 30, 300, 3, "copy.bin", 60, "hard");
+        insert_file(&conn, 20, 200, 2, "copy.bin", 60, "hard");
+        // The same listed file in another project.
+        conn.execute(
+            "INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind)
+             VALUES(21, 2, 102, 'listed-twice.bin', 'listed-twice.bin', 'file')",
+            [],
+        )
+        .unwrap();
+        insert_file(&conn, 22, 202, 2, "reader.md", 5, "reader");
+        insert_file(&conn, 23, 203, 2, "only-one-uses-it.bin", 95, "asset");
+        insert_file(&conn, 24, 204, 2, "also-only-one.bin", 96, "asset-2");
+        insert_file(&conn, 25, 205, 2, "private.env", 97, "asset-3");
+        conn.execute("UPDATE nav_item SET is_sensitive = 1 WHERE id = 25", [])
+            .unwrap();
+        for (source, target, matched, kind) in [
+            (22, 103, 13, "markdown_links_to"),
+            (10, 203, 23, "markdown_links_to"),
+            (14, 204, 24, "markdown_links_to"),
+            (10, 204, 24, "markdown_links_to"),
+            (14, 103, 13, "markdown_links_to"),
+            // One document, one file, two kinds of link.
+            (14, 205, 25, "markdown_links_to"),
+            (14, 205, 25, "depends_on"),
+        ] {
+            conn.execute(
+                "INSERT INTO edge(source_nav_id, target_node_id, matched_target_nav_id, kind, confidence)
+                 VALUES(?1, ?2, ?3, ?4, 'High')",
+                params![source, target, matched, kind],
+            )
+            .unwrap();
+        }
+
+        let answer = |target: i64, limit: usize| {
+            TEST_LOOK_UP_EACH_UP_TO.set(limit);
+            let result = recoverable_for_target(&conn, target).unwrap();
+            TEST_LOOK_UP_EACH_UP_TO.set(LOOK_UP_EACH_UP_TO);
+            let mut owned = result.mutation_owned_node_ids.iter().collect::<Vec<_>>();
+            owned.sort_unstable();
+            (
+                format!("{:?}", result.summary),
+                format!("{:?}", result.candidates),
+                format!("{:?}", result.shared_assets),
+                format!("{:?}", result.orphaned_files),
+                format!("{owned:?}"),
+            )
+        };
+        for target in [1, 2, 3, 100, 101, 102, 103, 104, 105, 200, 203, 300] {
+            assert_eq!(answer(target, 25_000), answer(target, 0), "target {target}");
+        }
+
+        // And the answer is the right one: the hard link, the file listed twice and the file
+        // another project links to stay; what only this project links to is counted elsewhere.
+        let result = recoverable_for_target(&conn, 1).unwrap();
+        assert_eq!(
+            result.recoverable_node_ids,
+            HashSet::from([100, 104]),
+            "only what no other project holds or links to"
+        );
+        assert_eq!(result.summary.sensitive_count, 1, "counted once");
+        assert_eq!(
+            result
+                .candidates
+                .iter()
+                .map(|candidate| candidate.nav_id)
+                .collect::<Vec<_>>(),
+            vec![14, 13, 10, 11, 12, 15],
+            "shortest path first, counted in letters"
+        );
+        let shared = result
+            .shared_assets
+            .iter()
+            .map(|asset| {
+                let projects = asset.referenced_by.iter().map(|by| by.project_id);
+                (asset.node_id, projects.collect::<Vec<_>>())
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(shared[&101], vec![2, 3], "in the order they were listed");
+        assert_eq!(shared[&105], vec![2, 3]);
+        assert_eq!(shared[&102], vec![2]);
+        assert_eq!(shared[&103], vec![1, 2]);
+        assert_eq!(
+            result
+                .orphaned_files
+                .iter()
+                .map(|file| file.node_id)
+                .collect::<Vec<_>>(),
+            vec![204, 203],
+            "in the order of the documents that link to them"
+        );
+    }
+
+    /// How many steps SQLite takes for one cleanup check, to the nearest hundred: the same on
+    /// every PC, unlike a time.
+    fn steps_of_a_check(conn: &Connection, target: i64) -> u64 {
+        let hundreds = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = std::sync::Arc::clone(&hundreds);
+        conn.progress_handler(
+            100,
+            Some(move || {
+                counted.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        recoverable_for_target(conn, target).unwrap();
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        hundreds.load(Ordering::Relaxed) * 100
+    }
+
+    #[test]
+    fn a_small_check_does_not_read_the_rest_of_the_list() {
+        let conn = test_conn();
+        // The indexes the app's list has for these tables.
+        conn.execute_batch(
+            "CREATE INDEX idx_node_kind ON node(kind);
+             CREATE INDEX idx_node_inode ON node(volume_id, inode_key);
+             CREATE INDEX idx_nav_project_path_length ON nav_item(project_id, length(path));
+             CREATE INDEX idx_nav_parent ON nav_item(parent_nav_id);
+             CREATE INDEX idx_nav_node ON nav_item(node_id);
+             CREATE INDEX idx_edge_source_nav ON edge(source_nav_id, kind);
+             CREATE INDEX idx_edge_target_node ON edge(target_node_id, kind);",
+        )
+        .unwrap();
+        for (id, name) in [(1, "small"), (2, "large"), (3, "one object, many names")] {
+            insert_project(&conn, id, name);
+        }
+        insert_file(&conn, 10, 100, 1, "a.md", 50, "own");
+        insert_file(&conn, 11, 101, 1, "b.md", 50, "own-too");
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+             INSERT INTO node(id, kind, path, name, volume_id, inode_key, link_count, size_apparent)
+             SELECT 100000 + i, 'file', 'f' || i, 'f' || i, 'vol', 'large-' || i, 1, 1 FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+             INSERT INTO node(id, kind, path, name, volume_id, inode_key, link_count, size_apparent)
+             SELECT 200000 + i, 'file', 'g' || i, 'g' || i, 'vol', 'same', 2000, 1 FROM n;
+             INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind)
+             SELECT id, CASE WHEN id < 200000 THEN 2 ELSE 3 END, id, path, name, 'file'
+             FROM node WHERE id > 100000;
+             INSERT INTO edge(source_nav_id, target_node_id, matched_target_nav_id, kind, confidence)
+             SELECT id, id + 1, id + 1, 'markdown_links_to', 'High'
+             FROM nav_item WHERE id BETWEEN 100001 AND 119999;",
+        )
+        .unwrap();
+
+        for (target, most) in [
+            // A project of two files, one of them, and a file of the large project.
+            (1, 2_000),
+            (100, 2_000),
+            (100_500, 2_000),
+            // 2,000 names of one file object are looked up once, not once per name.
+            (3, 300_000),
+        ] {
+            let steps = steps_of_a_check(&conn, target);
+            assert!(steps <= most, "target {target}: {steps} steps");
+        }
     }
 
     #[test]

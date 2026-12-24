@@ -2503,6 +2503,252 @@ mod tests {
         )
     }
 
+    /// What an app needs to go from a folder's name to an action: its ids by path, which
+    /// arguments an action takes, and one project's conversations.
+    #[test]
+    fn an_app_finds_ids_by_path_arguments_and_one_projects_conversations() {
+        let setup = setup();
+        let project = setup.project_id;
+        let by_path = |path: &str| {
+            app_action(
+                &setup,
+                "project_nav_path",
+                json!({ "projectId": project, "path": path }),
+            )
+        };
+        let found = by_path("docs/a.md").unwrap();
+        let node = found.as_array().unwrap().last().unwrap()["nodeId"].clone();
+        assert_eq!(
+            found,
+            app_action(
+                &setup,
+                "project_nav_path",
+                json!({ "projectId": project, "nodeId": node })
+            )
+            .unwrap()
+        );
+        assert_eq!(by_path(".\\DOCS\\A.md").unwrap(), found);
+        assert!(app_action(
+            &setup,
+            "project_nav_path",
+            json!({ "projectId": project, "nodeId": node, "path": "docs/a.md" })
+        )
+        .is_err());
+        for outside in ["../other", "C:/Windows", "", "docs/none.md"] {
+            assert!(by_path(outside)
+                .unwrap_err()
+                .contains("Nothing at that path"));
+        }
+
+        let error = app_action(&setup, "project_get", json!({ "path": "docs" })).unwrap_err();
+        assert!(error.contains("project_get takes: projectId."), "{error}");
+
+        let conversation = |path: &str, linked: Vec<i64>, modified_ms: i64| {
+            hangar_core::SessionDiscoveryCandidate {
+                path: path.to_string(),
+                display_name: "Made up".to_string(),
+                source_kind: "test".to_string(),
+                source_label: "Test".to_string(),
+                session_kind: "chat".to_string(),
+                confidence: "high".to_string(),
+                linked_project_paths: Vec::new(),
+                linked_registered_project_ids: linked,
+                association: "cwd".to_string(),
+                modified_ms: Some(modified_ms),
+            }
+        };
+        made_up_conversations::set(vec![
+            conversation("C:/chats/old.jsonl", vec![project], 1),
+            conversation("C:/chats/other.jsonl", vec![project + 1], 2),
+            conversation("C:/chats/new.jsonl", vec![project, project + 1], 3),
+        ]);
+        let listed = |args: Value| {
+            let seen = app_action(&setup, "sessions_visible", args).unwrap();
+            let paths: Vec<String> = seen["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|session| session["path"].as_str().unwrap().replace("C:/chats/", ""))
+                .collect();
+            (seen["total"].as_i64().unwrap(), paths.join(" "))
+        };
+        assert_eq!(
+            listed(json!({})),
+            (3, "new.jsonl other.jsonl old.jsonl".to_string())
+        );
+        assert_eq!(
+            listed(json!({ "projectId": project })),
+            (2, "new.jsonl old.jsonl".to_string())
+        );
+        assert_eq!(
+            listed(json!({ "projectId": project, "limit": 1 })),
+            (2, "new.jsonl".to_string())
+        );
+        assert!(app_action(
+            &setup,
+            "sessions_visible",
+            json!({ "projectId": project + 1 })
+        )
+        .is_err());
+    }
+
+    /// A list cut short for an app says how many there are in all, not how many it was given.
+    #[test]
+    fn a_cut_list_says_how_many_there_are_in_all() {
+        let setup = setup();
+        let folder = setup.root.join("many");
+        for name in ["docs", "old-1", "old-2", "old-3"] {
+            std::fs::create_dir_all(folder.join(name)).unwrap();
+        }
+        for number in 0..90 {
+            std::fs::write(folder.join(format!("docs/{number:02}.md")), "# A\n").unwrap();
+        }
+        // Five files nothing links to, the largest last by name, and two pairs of copies.
+        for (name, bytes) in [
+            ("old-1/a.dat", 10_000),
+            ("old-1/b.dat", 10_000),
+            ("old-2/c.dat", 30_000),
+            ("old-2/d.dat", 30_000),
+            ("old-3/z.mp4", 90_000),
+        ] {
+            std::fs::write(folder.join(name), vec![b'x'; bytes]).unwrap();
+        }
+        let project = add_and_scan(&setup.state, &folder);
+        let setup = seen_with(setup, &[project]);
+
+        for docs in [
+            file(
+                &setup,
+                hangar_agent::AgentMethod::ListContextFiles,
+                json!({ "projectId": project }),
+            )
+            .unwrap(),
+            app_action(
+                &setup,
+                "project_context_files",
+                json!({ "projectId": project }),
+            )
+            .unwrap(),
+        ] {
+            assert_eq!(docs["contextFiles"].as_array().unwrap().len(), 80);
+            assert_eq!(docs["contextCount"], 90);
+        }
+
+        let unused = file(
+            &setup,
+            hangar_agent::AgentMethod::ListOrphanAssets,
+            json!({ "projectId": project, "limit": 2 }),
+        )
+        .unwrap();
+        assert_eq!(unused["total"], 5, "{unused}");
+        let paths: Vec<&str> = unused["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["old-3/z.mp4", "old-2/c.dat"]);
+        let unused = app_action(&setup, "graph_orphans", json!({ "limit": 2 })).unwrap();
+        assert_eq!(unused["total"], 5, "{unused}");
+        assert_eq!(unused["candidates"].as_array().unwrap().len(), 2);
+
+        let copies = file(
+            &setup,
+            hangar_agent::AgentMethod::ListDuplicateCandidates,
+            json!({ "projectId": project, "limit": 1 }),
+        )
+        .unwrap();
+        assert_eq!(copies["total"], 2, "{copies}");
+        assert_eq!(copies["groups"].as_array().unwrap().len(), 1);
+
+        let forgotten = app_action(
+            &setup,
+            "lost_project_candidates",
+            json!({ "projectId": project, "keyword": "old-", "limit": 1 }),
+        )
+        .unwrap();
+        assert_eq!(forgotten["total"], 3, "{forgotten}");
+        assert_eq!(forgotten["candidates"].as_array().unwrap().len(), 1);
+    }
+
+    /// Many changes at once are cut to what an app can read; one file it names comes whole.
+    #[test]
+    fn a_long_answer_with_changes_is_shortened_and_one_file_comes_whole() {
+        let setup = setup();
+        let project = setup.project_id;
+        let folder = setup.root.join("old-project");
+        let names: Vec<String> = (0..60)
+            .map(|number| format!("docs/{number:02}.md"))
+            .collect();
+        let write = |text: &str| {
+            for name in &names {
+                let body: String = (0..100)
+                    .map(|line| format!("{text} {line} of {name}\n"))
+                    .collect();
+                std::fs::write(folder.join(name), body).unwrap();
+            }
+        };
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&folder)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        };
+        write("before");
+        git(&["init", "--quiet"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", "first"]);
+        write("after");
+        // The person's look saves it as a review.
+        crate::project_git_change_set(&setup.state, project).unwrap();
+        let setup = seen_with(setup, &[project]);
+        let entry = crate::project_review_ledger(&setup.state, project, None).unwrap()[0].id;
+
+        for (action, more) in [
+            ("project_git_change_set", json!({})),
+            ("project_recap", json!({ "sessionPaths": [] })),
+            ("project_review_ledger", json!({})),
+            ("project_review_ledger", json!({ "entryId": entry })),
+        ] {
+            let ask = |file: Option<&str>| {
+                let mut args = more.clone();
+                args["projectId"] = json!(project);
+                if let Some(file) = file {
+                    args["filePath"] = json!(file);
+                }
+                let answer = app_action(&setup, action, args).unwrap();
+                let size = answer.to_string().len();
+                let changes = answer
+                    .get(0)
+                    .map_or(answer.clone(), |entry| entry["changeSet"].clone());
+                (changes, size)
+            };
+            let (seen, size) = ask(None);
+            assert!(size < 45 * 1024, "{action}: {size}");
+            let files = seen["files"].as_array().unwrap();
+            assert_eq!(files.len(), 60, "{action}");
+            let whole = |file: &Value| file.to_string().contains("after 99 of");
+            let cut = files.iter().filter(|file| !whole(file)).count();
+            assert!((1..60).contains(&cut), "{action}: {cut}");
+            let note = seen["coverage"]["note"].as_str().unwrap();
+            assert!(
+                note.contains(&format!(
+                    "listed without their lines: {cut}. Ask for the rest"
+                )) && note.contains("filePath"),
+                "{action}: {note}"
+            );
+            let (seen, _) = ask(Some("docs/59.md"));
+            assert_eq!(seen["files"].as_array().unwrap().len(), 1, "{action}");
+            assert!(whole(&seen["files"][0]), "{action}");
+        }
+    }
+
     /// AI tools as clients: in the running desktop a change runs straight away, with no
     /// question, as the person's own would; Pause and the bigger-changes switch stop it.
     #[test]
@@ -4021,6 +4267,22 @@ mod tests {
         );
     }
 
+    /// Nothing corrects an AI app's answer later, so it holds what is true now.
+    #[test]
+    fn an_app_is_never_given_an_old_answer_about_recent_use() {
+        let setup = setup();
+        let project = setup.root.join("old-project");
+        crate::remember_past_app_use(&setup.state, &project.to_string_lossy());
+        let shown = crate::projects_list_lite(&setup.state).unwrap();
+        let shown = shown.iter().find(|item| item.id == setup.project_id);
+        assert!(shown.unwrap().is_current, "the window shows what it knew");
+
+        let told = app_action(&setup, "projects_list_lite", json!({})).unwrap();
+        assert_eq!(told[0]["id"].as_i64(), Some(setup.project_id));
+        assert_eq!(told[0]["isCurrent"], json!(false), "{told}");
+        assert_eq!(told[0]["app"], json!(null), "{told}");
+    }
+
     /// Finding files by name searches every project but answers only with the app's own.
     #[test]
     fn quick_open_and_recent_changes_stay_inside_the_apps_projects() {
@@ -4395,6 +4657,57 @@ mod tests {
             .unwrap()
             .to_ascii_lowercase()
             .contains("bodycanary"));
+    }
+
+    /// What a withheld project holds never shows in an app's own lists: not by taking the
+    /// place of its docs, nor in a total that changes with the limit.
+    #[test]
+    fn a_withheld_project_takes_no_place_in_an_apps_lists() {
+        let setup = setup();
+        let outer = setup.root.join("theirs");
+        let mine = outer.join("mine");
+        for n in 0..7 {
+            let old = mine.join(format!("old-{n}"));
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join("a.dat"), "x".repeat(20_000 + n)).unwrap();
+        }
+        std::fs::write(outer.join("README.md"), "# theirs\n").unwrap();
+        let mine_id = add_and_scan(&setup.state, &mine);
+        let app = reader_app(&setup, "Inner", &["read_structure"], &[mine_id]);
+        let forgotten = |limit: usize| {
+            app(
+                hangar_agent::AgentMethod::AppAction,
+                json!({ "action": "lost_project_candidates", "args": {
+                    "projectId": mine_id, "limit": limit, "minSizeBytes": 0, "includePartial": true
+                } }),
+            )
+            .unwrap()["total"]
+                .as_i64()
+                .unwrap()
+        };
+        assert!(forgotten(200) > 1);
+        add_and_scan(&setup.state, &outer);
+        assert_eq!(forgotten(1), forgotten(200));
+
+        // The other way round: more docs than fit, in a project inside the app's own.
+        let own = setup.root.join("old-project");
+        let agents = own.join("Private").join(".claude").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        for n in 0..90 {
+            std::fs::write(agents.join(format!("helper-{n}.md")), "# Helper\n").unwrap();
+        }
+        std::fs::write(own.join("NOTES.md"), "# Notes\n").unwrap();
+        add_and_scan(&setup.state, &own.join("Private"));
+        add_and_scan(&setup.state, &own);
+        let app = reader_app(&setup, "Outer", &["read_structure"], &[setup.project_id]);
+        let docs = app(
+            hangar_agent::AgentMethod::AppAction,
+            json!({ "action": "project_context_files", "args": { "projectId": setup.project_id } }),
+        )
+        .unwrap();
+        let docs = docs["contextFiles"].as_array().unwrap();
+        assert!(!docs.is_empty());
+        assert!(!json!(docs).to_string().contains("helper-"), "{docs:?}");
     }
 
     /// `markdown read` (AgentReadBody) keeps a file of a project nested inside the app's
@@ -5768,6 +6081,16 @@ mod tests {
         assert_eq!(seen.as_array().unwrap().len(), saved.len(), "{seen}");
         assert!(!seen.to_string().contains(TEXT), "{seen}");
         assert!(seen.to_string().contains("a change of its own"), "{seen}");
+        // Nor when it asks for that one file of each of them.
+        for entry in &saved {
+            let seen = app_action(
+                &setup,
+                "project_review_ledger",
+                json!({ "projectId": project, "entryId": entry.id, "filePath": "README.md" }),
+            )
+            .unwrap();
+            assert!(!seen.to_string().contains(TEXT), "{seen}");
+        }
         assert_eq!(made_up_conversations::times_read(), 0);
 
         // Changes saved from a conversation the app didn't name are the person's to see.
@@ -5813,8 +6136,22 @@ mod tests {
                 theirs > 0
             );
             assert!(!seen.to_string().contains(TEXT), "{seen}");
+            // The same when it asks for that review by its id.
+            let from_the_conversation = crate::project_review_ledger(&setup.state, project, None)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.source_ref == "C:/chats/theirs.jsonl")
+                .unwrap();
+            let seen = app_action(
+                &setup,
+                "project_review_ledger",
+                json!({ "projectId": project, "entryId": from_the_conversation.id }),
+            )
+            .unwrap();
+            assert_eq!(seen.as_array().unwrap().len(), theirs, "{seen}");
+            assert!(!seen.to_string().contains(TEXT), "{seen}");
         }
-        assert_eq!(made_up_conversations::times_read(), 3);
+        assert_eq!(made_up_conversations::times_read(), 6);
         let recap = crate::project_recap(&setup.state, project, Vec::new()).unwrap();
         assert!(serde_json::to_string(&recap).unwrap().contains(TEXT));
         let recap = app_action(

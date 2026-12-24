@@ -783,11 +783,9 @@ Var CodeHangarCommandPathReceiptValid
   !insertmacro CODEHANGAR_LOCK_SHELL
   ${If} $9 = 1
     !ifdef CODEHANGAR_CONNECTOR_EDITION
+      ; The app works without the command, so a PATH that can't be changed safely (a very
+      ; long one, for instance) never ends the installation. It is said below.
       !insertmacro CODEHANGAR_INSTALL_COMMAND_PATH
-      ${If} $CodeHangarCommandPathStatus != 1
-        !insertmacro CODEHANGAR_UNLOCK_SHELL
-        Abort "Code Hangar AI Connector could not register its command safely in your user PATH. Existing PATH entries and ownership records were preserved."
-      ${EndIf}
     !endif
     ReadRegStr $7 HKCU "Software\JCOM Labs\Code Hangar\ShellIntegration" "OwnerExecutable"
     ; An absent owner is accepted only when the primary command values are also
@@ -860,9 +858,18 @@ Var CodeHangarCommandPathReceiptValid
       ${EndIf}
     ${EndIf}
     !insertmacro CODEHANGAR_UNLOCK_SHELL
+    !ifdef CODEHANGAR_CONNECTOR_EDITION
+      ; Only now: another installer waits for the lock while the person reads this.
+      ${If} $CodeHangarCommandPathStatus != 1
+        DetailPrint "The code-hangar command couldn't be added to your PATH safely. Your existing PATH entries were kept."
+        ${If} $UpdateMode <> 1
+          MessageBox MB_OK|MB_ICONINFORMATION "Code Hangar AI Connector is installed, but its code-hangar command couldn't be added to your PATH safely. Your existing PATH entries were kept.$\r$\n$\r$\nTo use the command by name in a terminal, add this folder to your PATH yourself:$\r$\n$INSTDIR$\r$\n$\r$\nIf you already added it, there's nothing to do." /SD IDOK
+        ${EndIf}
+      ${EndIf}
+    !endif
   ${Else}
     !ifdef CODEHANGAR_CONNECTOR_EDITION
-      Abort "Code Hangar AI Connector could not lock its per-user integration settings. The command PATH was left untouched."
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Code Hangar couldn't lock the Windows File Explorer settings safely. The app was installed, but the existing File Explorer integration and your PATH were left untouched, so the code-hangar command may not be found by name." /SD IDOK
     !else
     MessageBox MB_OK|MB_ICONEXCLAMATION "Code Hangar couldn't lock the Windows File Explorer settings safely. The app was installed, but the existing File Explorer integration was left untouched." /SD IDOK
     !endif

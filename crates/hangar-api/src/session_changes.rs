@@ -63,6 +63,8 @@ pub(crate) struct GitChangeEvidence<'a> {
     pub working_patch: &'a str,
     pub untracked_paths: &'a [String],
     pub output_truncated: bool,
+    /// Which files were never compared, in words: sentences for the note, or nothing.
+    pub never_compared: &'a str,
     pub committed_since_requested: bool,
     pub committed_since_unavailable: bool,
 }
@@ -127,13 +129,16 @@ pub(crate) fn build_git_change_set(
     }
     let mut change_set = finalize(requested_path, state);
     change_set.source_kind = "Local Git".to_string();
+    let not_all = evidence.output_truncated
+        || !evidence.never_compared.is_empty()
+        || evidence.committed_since_unavailable;
     change_set.coverage = SessionChangeCoverage {
-        level: if evidence.output_truncated || evidence.committed_since_unavailable {
+        level: if not_all {
             "direct_edits".to_string()
         } else {
             "full".to_string()
         },
-        label: if evidence.output_truncated || evidence.committed_since_unavailable {
+        label: if not_all {
             "Git changes (not all shown)".to_string()
         } else {
             "Git changes now".to_string()
@@ -152,6 +157,7 @@ pub(crate) fn build_git_change_set(
                 .to_string()
         },
     };
+    change_set.coverage.note.push_str(evidence.never_compared);
     change_set
 }
 

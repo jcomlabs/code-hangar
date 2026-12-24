@@ -4236,7 +4236,7 @@ $qaEnvironmentNames = @(
   'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER', 'CC', 'CXX', 'AR',
   'CC_X86_64_PC_WINDOWS_MSVC', 'CXX_X86_64_PC_WINDOWS_MSVC', 'AR_X86_64_PC_WINDOWS_MSVC',
   'RC', 'INCLUDE', 'LIB', 'LIBPATH', 'VCINSTALLDIR', 'VCToolsInstallDir',
-  'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion', 'PATH',
+  'WindowsSdkDir', 'WindowsSDKVersion', 'UniversalCRTSdkDir', 'UCRTVersion', 'OPENSSL_RUST_USE_NASM', 'PATH',
   'LOCALAPPDATA', 'TEMP', 'TMP',
   'npm_config_cache', 'npm_config_offline', 'npm_config_audit', 'npm_config_fund',
   'npm_config_userconfig', 'npm_config_globalconfig'

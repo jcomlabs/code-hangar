@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const appSource = readFileSync(new URL("../App.tsx", import.meta.url), "utf8");
+const desktopSource = readFileSync(new URL("../../src-tauri/src/main.rs", import.meta.url), "utf8");
 
 function sourceBetween(start: string, end: string) {
   const startIndex = appSource.indexOf(start);
@@ -231,6 +232,20 @@ describe("project refresh contract", () => {
     expect(listener.indexOf("shellOpenLatestRequestSequenceRef.current = Math.max")).toBeLessThan(
       listener.indexOf("setShellOpenRevision")
     );
+  });
+
+  it("reads the project list once more when the AI apps' own lists say something new", () => {
+    const listener = sourceBetween(
+      'void listen("project-apps-changed"',
+      "// The first read of a shell-supplied file is DB-independent."
+    );
+
+    expect(listener).toContain("api.projectsListLite()");
+    expect(listener).toContain("projectListOrderRef.current.issue()");
+    expect(listener).toContain("projectListOrderRef.current.accept(ticket)");
+    // Never over an open Viewer, nor over the list a start over just cleared.
+    expect(listener).toContain("resettingRef.current || shellViewerRef.current");
+    expect(desktopSource).toContain('app.emit("project-apps-changed", ())');
   });
 
   it("closes a provisional Viewer locally before attempting a catalog refresh", () => {

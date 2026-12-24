@@ -1,4 +1,6 @@
 mod git_snapshot;
+mod project_paths;
+mod review_memory;
 use hangar_core::{
     ExportResult, ProjectReviewCheckpoint, ReviewLedgerEntry, SessionChangeCoverage,
     SessionChangeSet, SessionFileReality,
@@ -9,10 +11,16 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use project_paths::ProjectPaths;
+use review_memory::Remembering;
+pub(crate) use review_memory::ReviewMemory;
 
 const GIT_OUTPUT_CAP: usize = 4 * 1024 * 1024;
 const REALITY_READ_CAP: u64 = 2 * 1024 * 1024;
@@ -85,32 +93,53 @@ fn read_project_session_change_set(
     path: String,
     retain: bool,
 ) -> Result<SessionChangeSet, String> {
-    let prepared = prepare_project_session_change_set(state, project_id, &path)?;
-    finish_project_session_change_set(state, project_id, &path, prepared, retain)
+    let paths = ProjectPaths::new(&project_root(state, project_id)?);
+    let earlier = retain.then(|| remembering(state, paths.root())).flatten();
+    let prepared = prepare_project_session_change_set(&paths, &path, earlier.as_ref())?;
+    if retain {
+        save_ledger_copies(
+            state,
+            project_id,
+            &[LedgerCopy::of_conversation(&path, &prepared, &paths)],
+        )?
+        .remove(0)
+        .map_err(super::to_message)?;
+    }
+    Ok(prepared.change_set)
+}
+
+fn project_root(state: &super::AppState, project_id: i64) -> Result<PathBuf, String> {
+    state
+        .db()?
+        .project_get(project_id)
+        .map_err(super::to_message)?
+        .map(|project| PathBuf::from(project.path))
+        .ok_or_else(|| "That project is no longer in Code Hangar.".to_string())
+}
+
+/// What earlier readings of this project may tell the What changed screen. Nothing for an AI
+/// app: its answers are read from the files each time, as every review mark and Windows
+/// question is.
+fn remembering<'a>(state: &'a super::AppState, root: &Path) -> Option<Remembering<'a>> {
+    (!hangar_core::answering_ai_app()).then(|| state.review_memory.reading(root))
 }
 
 /// One conversation's changes, read and checked against the project folder, not yet saved.
 struct PreparedSessionChangeSet {
     change_set: SessionChangeSet,
-    project_path: String,
     modified_ms: Option<i64>,
-    parse: Duration,
-    reconcile: Duration,
 }
 
 /// Read one conversation's changes and check them against the project folder. Saves
 /// nothing, so several conversations can be read at once.
 fn prepare_project_session_change_set(
-    state: &super::AppState,
-    project_id: i64,
+    paths: &ProjectPaths,
     path: &str,
+    earlier: Option<&Remembering<'_>>,
 ) -> Result<PreparedSessionChangeSet, String> {
-    let project = state
-        .db()?
-        .project_get(project_id)
-        .map_err(super::to_message)?
-        .ok_or_else(|| "That project is no longer in Code Hangar.".to_string())?;
     let (canonical, fragment) = super::resolve_allowed_session_file(path)?;
+    // Durations only (no paths): see `build_project_recap`.
+    let timing = std::env::var_os("CODEHANGAR_TIMING").is_some();
     let parse_started = Instant::now();
     let mut change_set = if let Some(composer_id) = fragment
         .as_deref()
@@ -125,78 +154,55 @@ fn prepare_project_session_change_set(
     {
         super::session_changes::unsupported_change_set(path.to_string())
     } else {
-        super::session_changes::build_session_change_set(&canonical, path.to_string())?
+        // Cursor's chats above share one database file, so one chat's file says nothing about
+        // that chat alone and they are read every time.
+        let read =
+            || super::session_changes::build_session_change_set(&canonical, path.to_string());
+        match earlier {
+            Some(earlier) => earlier.conversation(path, &canonical, read)?,
+            None => read()?,
+        }
     };
     let parse = parse_started.elapsed();
     let reconcile_started = Instant::now();
-    reconcile_change_set(&mut change_set, Path::new(&project.path));
-    let reconcile = reconcile_started.elapsed();
+    reconcile_change_set(&mut change_set, paths);
+    if timing {
+        eprintln!(
+            "recap:   parse {parse:?} ({} files, {} edits) reconcile {:?}",
+            change_set.files.len(),
+            change_set.edit_count,
+            reconcile_started.elapsed()
+        );
+    }
     let modified_ms = fs::metadata(&canonical)
         .ok()
         .and_then(|metadata| metadata.modified().ok())
         .and_then(system_time_ms);
     Ok(PreparedSessionChangeSet {
         change_set,
-        project_path: project.path,
         modified_ms,
-        parse,
-        reconcile,
     })
 }
 
-/// Save one prepared conversation's evidence (when `retain`), one at a time: the saved
-/// reviews form a hash chain per project, so two saves must never interleave.
-fn finish_project_session_change_set(
-    state: &super::AppState,
-    project_id: i64,
-    path: &str,
-    prepared: PreparedSessionChangeSet,
-    retain: bool,
-) -> Result<SessionChangeSet, String> {
-    let timing = std::env::var_os("CODEHANGAR_TIMING").is_some();
-    let PreparedSessionChangeSet {
-        change_set,
-        project_path,
-        modified_ms,
-        parse,
-        reconcile,
-    } = prepared;
-    let store_started = Instant::now();
-    if retain {
-        let ledger_copy = ledger_safe_change_set(&change_set, Path::new(&project_path));
-        state
-            .db()?
-            .store_review_evidence(project_id, path, modified_ms, &ledger_copy)
-            .map_err(super::to_message)?;
-    }
-    if timing {
-        eprintln!(
-            "recap:   parse {parse:?} ({} files, {} edits) reconcile {reconcile:?} store {:?}",
-            change_set.files.len(),
-            change_set.edit_count,
-            store_started.elapsed()
-        );
-    }
-    Ok(change_set)
-}
-
-/// [`prepare_project_session_change_set`] for each path, in order, on up to four threads.
+/// [`prepare_project_session_change_set`] for each conversation, in order, on up to four
+/// threads.
 fn prepare_project_session_change_sets(
-    state: &super::AppState,
-    project_id: i64,
-    paths: &[String],
+    paths: &ProjectPaths,
+    conversations: &[String],
+    earlier: Option<&Remembering<'_>>,
 ) -> Vec<Result<PreparedSessionChangeSet, String>> {
-    map_in_order(paths, 4, |path| {
-        prepare_project_session_change_set(state, project_id, path)
+    map_in_order(conversations, 4, |conversation| {
+        prepare_project_session_change_set(paths, conversation, earlier)
     })
     .into_iter()
     .map(|answer| answer.unwrap_or_else(|| Err("This conversation couldn't be read.".to_string())))
     .collect()
 }
 
-/// `work` for each item on up to `threads` threads, the answers in the items' order.
-/// `None` for each item of a thread that panicked.
-fn map_in_order<T: Sync, R: Send>(
+/// `work` for each item on up to `threads` threads, the answers in the items' order. Each
+/// thread takes the next item when it is done with one, because a few items can take most of
+/// the time. `None` for an item whose work panicked.
+pub(crate) fn map_in_order<T: Sync, R: Send>(
     items: &[T],
     threads: usize,
     work: impl Fn(&T) -> R + Sync,
@@ -204,33 +210,98 @@ fn map_in_order<T: Sync, R: Send>(
     if items.len() < 2 || threads < 2 {
         return items.iter().map(|item| Some(work(item))).collect();
     }
-    let chunk = items.len().div_ceil(threads);
-    let work = &work;
+    let next = AtomicUsize::new(0);
+    let take_turns = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(index) else {
+                return done;
+            };
+            done.push((index, catch_unwind(AssertUnwindSafe(|| work(item))).ok()));
+        }
+    };
+    let mut answers = items.iter().map(|_| None).collect::<Vec<_>>();
     thread::scope(|scope| {
-        let workers: Vec<_> = items
-            .chunks(chunk)
-            .map(|part| {
-                let handle =
-                    scope.spawn(move || part.iter().map(|item| Some(work(item))).collect());
-                (part.len(), handle)
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|(count, worker)| {
-                worker
-                    .join()
-                    .unwrap_or_else(|_| (0..count).map(|_| None).collect::<Vec<_>>())
-            })
-            .collect()
-    })
+        let workers = (0..threads.min(items.len()))
+            .map(|_| scope.spawn(take_turns))
+            .collect::<Vec<_>>();
+        for worker in workers {
+            for (index, answer) in worker.join().unwrap_or_default() {
+                answers[index] = answer;
+            }
+        }
+    });
+    answers
 }
 
 pub(crate) fn project_git_change_set(
     state: &super::AppState,
     project_id: i64,
 ) -> Result<SessionChangeSet, String> {
-    read_project_git_change_set(state, project_id, true)
+    let paths = ProjectPaths::new(&project_root(state, project_id)?);
+    let earlier = remembering(state, paths.root());
+    let change_set = read_project_git_change_set(state, project_id, &paths, earlier.as_ref())?;
+    save_ledger_copies(
+        state,
+        project_id,
+        &[LedgerCopy::of_git(&change_set, &paths)],
+    )?
+    .remove(0)
+    .map_err(super::to_message)?;
+    Ok(change_set)
+}
+
+/// One source of a reading as Saved from earlier reviews keeps it.
+struct LedgerCopy {
+    source_ref: String,
+    modified_ms: Option<i64>,
+    change_set: SessionChangeSet,
+    from_git: bool,
+}
+
+impl LedgerCopy {
+    fn of_conversation(
+        path: &str,
+        prepared: &PreparedSessionChangeSet,
+        paths: &ProjectPaths,
+    ) -> Self {
+        Self {
+            source_ref: path.to_string(),
+            modified_ms: prepared.modified_ms,
+            change_set: ledger_safe_change_set(&prepared.change_set, paths),
+            from_git: false,
+        }
+    }
+
+    fn of_git(change_set: &SessionChangeSet, paths: &ProjectPaths) -> Self {
+        let mut change_set = ledger_safe_change_set(change_set, paths);
+        note_other_names(&mut change_set, paths);
+        Self {
+            source_ref: format!("git:{}", paths.root().to_string_lossy()),
+            modified_ms: system_time_ms(SystemTime::now()),
+            change_set,
+            from_git: true,
+        }
+    }
+}
+
+/// Save the copies of one reading together, with one answer for each, in order.
+fn save_ledger_copies(
+    state: &super::AppState,
+    project_id: i64,
+    copies: &[LedgerCopy],
+) -> Result<Vec<hangar_db::DbResult<i64>>, String> {
+    let evidence = copies
+        .iter()
+        .map(|copy| hangar_db::ReviewEvidence {
+            source_ref: &copy.source_ref,
+            source_modified_ms: copy.modified_ms,
+            change_set: &copy.change_set,
+            always_now: copy.from_git,
+        })
+        .collect::<Vec<_>>();
+    Ok(state.db()?.store_review_evidence_all(project_id, &evidence))
 }
 
 /// Current index/working-tree evidence for correction review. Unlike Recap it
@@ -246,48 +317,38 @@ pub(crate) fn current_project_git_change_set(
         .project_get(project_id)
         .map_err(super::to_message)?
         .ok_or_else(|| "That project is no longer in Code Hangar.".to_string())?;
-    // An edit's Windows question shows this and reads it again after Yes. A stopped
-    // clock bounds it by the file cap only, so both reads see the same files.
-    let started = Instant::now();
-    read_git_change_set_with_clock(Path::new(&project.path), None, || started)
+    read_git_change_set_to_confirm(Path::new(&project.path))
 }
 
+/// The current Git changes for something the person confirms in a Windows question: a review
+/// mark, or an edit. They are read before the question and again after Yes, so a stopped clock
+/// bounds them by the file cap only, never by how fast Git answers, and both reads see the same
+/// files. Nothing an earlier reading remembered is used: every file is read.
+fn read_git_change_set_to_confirm(root: &Path) -> Result<SessionChangeSet, String> {
+    let started = Instant::now();
+    read_git_change_set(&ProjectPaths::new(root), None, || started, None)
+}
+
+/// The Git changes since the last review mark. Saves nothing.
 fn read_project_git_change_set(
     state: &super::AppState,
     project_id: i64,
-    retain: bool,
+    paths: &ProjectPaths,
+    earlier: Option<&Remembering<'_>>,
 ) -> Result<SessionChangeSet, String> {
-    let project = state
-        .db()?
-        .project_get(project_id)
-        .map_err(super::to_message)?
-        .ok_or_else(|| "That project is no longer in Code Hangar.".to_string())?;
-    let root = Path::new(&project.path);
     let checkpoint = state
         .db()?
         .project_review_checkpoint(project_id)
         .map_err(super::to_message)?;
     let mut change_set = read_git_change_set(
-        root,
+        paths,
         checkpoint
             .as_ref()
             .and_then(|checkpoint| checkpoint.git_head.as_deref()),
+        Instant::now,
+        earlier,
     )?;
     reconcile_git_change_set(&mut change_set);
-    let observed_ms = system_time_ms(SystemTime::now());
-    if retain {
-        let mut ledger_copy = ledger_safe_change_set(&change_set, root);
-        note_other_names(&mut ledger_copy, root);
-        state
-            .db()?
-            .store_review_evidence(
-                project_id,
-                &format!("git:{}", project.path),
-                observed_ms,
-                &ledger_copy,
-            )
-            .map_err(super::to_message)?;
-    }
     Ok(change_set)
 }
 
@@ -380,14 +441,17 @@ fn project_review_native_facts_at(
     })?;
 
     // Include agent conversations as well as ordinary chats. A checkpoint must
-    // cover the same broad local inventory that the Review inbox can display.
-    let report = super::project_session_inventory(
+    // cover the same broad local inventory that the Review inbox can display. It
+    // always reads its own: a mark never rests on a list that was asked for earlier.
+    let report = super::project_discovery_report_scoped(
         state,
-        Some(0),
+        // Only the conversations are used, so no other found folder is measured.
+        Some(1),
         Some(5_000),
         Some(true),
         Some(true),
         Some(false),
+        hangar_discovery::discover_session_inventory,
     )?;
     let inventory_complete = report.sessions.len() as u64 == report.total_sessions
         && !report
@@ -475,11 +539,7 @@ fn project_review_native_facts_at(
         .count() as u64;
 
     let head_before = read_git_head(&root);
-    // A stopped clock: this read is bound by the file cap only, never by how fast Git
-    // answers, so the read after the Windows question sees the same files as the one
-    // before it. The cap keeps it bounded.
-    let started = Instant::now();
-    let git_change_set = match read_git_change_set_with_clock(&root, None, || started) {
+    let git_change_set = match read_git_change_set_to_confirm(&root) {
         Ok(set) => set,
         // No Git program on this PC: the mark still covers the conversations, and Git's
         // part is recorded as unreadable. Without this, Mark as reviewed would never work on a PC
@@ -794,14 +854,11 @@ pub(crate) fn project_recap_for_ai(
     session_paths: Vec<String>,
     source_mode: &str,
 ) -> Result<(SessionChangeSet, PathBuf), String> {
-    let project = state
-        .db()?
-        .project_get(project_id)
-        .map_err(super::to_message)?
-        .ok_or_else(|| "That project is no longer in Code Hangar.".to_string())?;
+    let project_root = project_root(state, project_id)?;
+    let paths = ProjectPaths::new(&project_root);
     let recap = match source_mode {
         "combined" => build_project_recap(state, project_id, session_paths, false)?,
-        "git" => read_project_git_change_set(state, project_id, false)?,
+        "git" => read_project_git_change_set(state, project_id, &paths, None)?,
         "session" => {
             if session_paths.len() != 1 {
                 return Err("Choose exactly one AI conversation to explain.".to_string());
@@ -810,8 +867,7 @@ pub(crate) fn project_recap_for_ai(
         }
         _ => return Err("Code Hangar can't explain that part of What changed.".to_string()),
     };
-    let project_root = PathBuf::from(&project.path);
-    let mut safe = ledger_safe_change_set(&recap, &project_root);
+    let mut safe = ledger_safe_change_set(&recap, &paths);
     // The person's own AI reads what the person can; an AI app doesn't get the text of a file
     // that may also be in a project it wasn't given.
     if hangar_core::answering_ai_app() {
@@ -848,13 +904,17 @@ fn review_source_ref_key(source_ref: &str) -> String {
 /// Resolve a recorded project path through the same local containment gate
 /// used for reconciliation. Native aliases of one existing file collapse;
 /// case-distinct NTFS siblings and missing paths remain distinct.
-fn recap_file_key(project_root: &Path, recorded: &str) -> String {
-    authorized_change_path(project_root, recorded).map_or_else(
-        || format!("unresolved:{}", hangar_core::normalize_path(recorded)),
-        |path| format!("authorized:{}", crate::comparable_local_path(&path)),
-    )
+fn recap_file_key(paths: &ProjectPaths, recorded: &str) -> String {
+    let Some((path, identity)) = paths.check(recorded) else {
+        return format!("unresolved:{}", hangar_core::normalize_path(recorded));
+    };
+    let object = identity.and_then(|entry| crate::DirectLocalObjectIdentity::of(&path, entry));
+    format!("authorized:{}", crate::comparable_path_key(&path, object))
 }
 
+/// `retain_current` is for the What changed screen: what it reads is saved for later reviews,
+/// and files that didn't change since an earlier reading aren't read again. Without it nothing
+/// is saved and everything is read.
 fn build_project_recap(
     state: &super::AppState,
     project_id: i64,
@@ -880,29 +940,34 @@ fn build_project_recap(
     // with many conversations can take minutes here.
     let timing = std::env::var_os("CODEHANGAR_TIMING").is_some();
     let started = Instant::now();
-    // Read on several threads, then saved one by one in order (see
-    // `finish_project_session_change_set`).
-    let prepared = prepare_project_session_change_sets(state, project_id, &bounded_paths);
-    for (index, (path, prepared)) in bounded_paths.iter().zip(prepared).enumerate() {
-        let source_started = Instant::now();
-        let outcome = prepared.and_then(|prepared| {
-            finish_project_session_change_set(state, project_id, path, prepared, retain_current)
-        });
-        if timing {
-            eprintln!(
-                "recap: session {index} {} in {:?}",
-                if outcome.is_ok() { "ok" } else { "failed" },
-                source_started.elapsed()
-            );
-        }
-        match outcome {
-            Ok(change_set) => sources.push(("session", change_set)),
+    // Read on several threads, then saved together at the end: each save opens a new
+    // encrypted connection.
+    let mut copies = Vec::new();
+    let project_paths = ProjectPaths::new(Path::new(&project.path));
+    let earlier = retain_current
+        .then(|| remembering(state, project_paths.root()))
+        .flatten();
+    let prepared =
+        prepare_project_session_change_sets(&project_paths, &bounded_paths, earlier.as_ref());
+    for (path, prepared) in bounded_paths.iter().zip(prepared) {
+        match prepared {
+            Ok(prepared) => {
+                if retain_current {
+                    copies.push(LedgerCopy::of_conversation(path, &prepared, &project_paths));
+                }
+                sources.push(("session", prepared.change_set));
+            }
             Err(_) => failed_sources += 1,
         }
     }
     let git_started = Instant::now();
-    match read_project_git_change_set(state, project_id, retain_current) {
-        Ok(change_set) => sources.push(("git", change_set)),
+    match read_project_git_change_set(state, project_id, &project_paths, earlier.as_ref()) {
+        Ok(change_set) => {
+            if retain_current {
+                copies.push(LedgerCopy::of_git(&change_set, &project_paths));
+            }
+            sources.push(("git", change_set));
+        }
         Err(_) => failed_sources += 1,
     }
     if timing {
@@ -911,6 +976,21 @@ fn build_project_recap(
             git_started.elapsed(),
             started.elapsed()
         );
+    }
+    if retain_current {
+        let saving = Instant::now();
+        // One answer per source: a source whose copy can't be kept counts as one that
+        // couldn't be read.
+        let mut saved = save_ledger_copies(state, project_id, &copies)?.into_iter();
+        drop(copies);
+        sources.retain(|_| {
+            let kept = saved.next().is_some_and(|saved| saved.is_ok());
+            failed_sources += u64::from(!kept);
+            kept
+        });
+        if timing {
+            eprintln!("recap: saved in {:?}", saving.elapsed());
+        }
     }
     let current_source_count = sources.len();
     let current_coverage_levels = sources
@@ -1012,7 +1092,7 @@ fn build_project_recap(
                     });
                 }
             }
-            let file_key = recap_file_key(Path::new(&project.path), &file.path);
+            let file_key = recap_file_key(&project_paths, &file.path);
             if let Some(&index) = merged_index.get(&file_key) {
                 let existing = &mut combined.files[index];
                 existing.added_lines += file.added_lines;
@@ -1150,17 +1230,12 @@ fn combined_coverage<'a>(
 }
 
 fn read_git_change_set(
-    root: &Path,
+    paths: &ProjectPaths,
     reviewed_head: Option<&str>,
+    now: impl Fn() -> Instant + Sync,
+    earlier: Option<&Remembering<'_>>,
 ) -> Result<SessionChangeSet, String> {
-    read_git_change_set_with_clock(root, reviewed_head, Instant::now)
-}
-
-fn read_git_change_set_with_clock(
-    root: &Path,
-    reviewed_head: Option<&str>,
-    now: impl Fn() -> Instant,
-) -> Result<SessionChangeSet, String> {
+    let root = paths.root();
     #[cfg(windows)]
     checked_git_root(root)?;
     if !root.is_dir() || !checked_git_marker(root)? {
@@ -1182,7 +1257,7 @@ fn read_git_change_set_with_clock(
             omitted_records: 0,
         });
     }
-    git_snapshot::read(root, reviewed_head, now)
+    git_snapshot::read(paths, reviewed_head, now, earlier)
 }
 
 /// The error when this PC has no usable Git program. It says what to do: Git changes need
@@ -2393,12 +2468,12 @@ fn reconcile_git_change_set(change_set: &mut SessionChangeSet) {
     }
 }
 
-fn reconcile_change_set(change_set: &mut SessionChangeSet, project_root: &Path) {
+fn reconcile_change_set(change_set: &mut SessionChangeSet, paths: &ProjectPaths) {
     for file in &mut change_set.files {
-        file.reality = Some(compare_file_change(project_root, file));
+        file.reality = Some(compare_file_change(paths, file));
         // An AI tool may record a file by its full path; inside the project it is shown
         // like every other file, relative to the project.
-        if let Some(relative) = project_relative_path(project_root, &file.path) {
+        if let Some(relative) = project_relative_path(paths.root(), &file.path) {
             file.path = relative;
         }
     }
@@ -2450,28 +2525,24 @@ mod project_relative_path_tests {
 /// Notes in Git changes about to be saved which files have other names (hard links) now: their
 /// text was read from the disk. A file that is gone has only what the project's own Git history
 /// holds, and a conversation's changes are the conversation's own text, wherever the file is.
-fn note_other_names(git_changes: &mut SessionChangeSet, project_root: &Path) {
+fn note_other_names(git_changes: &mut SessionChangeSet, paths: &ProjectPaths) {
     for file in &mut git_changes.files {
-        file.had_other_names =
-            authorized_change_path(project_root, &file.path).is_some_and(|path| {
-                fs::symlink_metadata(&path).is_ok()
-                    && !matches!(
-                        hangar_fs::inspect_path_identity(&path).link_count,
-                        Some(0 | 1)
-                    )
-            });
+        file.had_other_names = paths
+            .check(&file.path)
+            .and_then(|(_, identity)| identity)
+            .is_some_and(|identity| !matches!(identity.link_count, Some(0 | 1)));
     }
 }
 
-fn ledger_safe_change_set(change_set: &SessionChangeSet, project_root: &Path) -> SessionChangeSet {
+fn ledger_safe_change_set(change_set: &SessionChangeSet, paths: &ProjectPaths) -> SessionChangeSet {
     let mut safe = change_set.clone();
     let mut excluded_edits = 0u64;
     safe.files.retain(|file| {
-        let Some(target) = authorized_change_path(project_root, &file.path) else {
+        let Some(target) = paths.authorized(&file.path) else {
             excluded_edits += file.edits.len() as u64;
             return false;
         };
-        let relative = target.strip_prefix(project_root).unwrap_or(&target);
+        let relative = target.strip_prefix(paths.root()).unwrap_or(&target);
         let relative_text = relative.to_string_lossy();
         let allowed = !hangar_protect::is_sensitive_path(&relative_text)
             && hangar_protect::protected_level_for_path(&relative_text).is_none()
@@ -2489,10 +2560,10 @@ fn ledger_safe_change_set(change_set: &SessionChangeSet, project_root: &Path) ->
 }
 
 fn compare_file_change(
-    project_root: &Path,
+    paths: &ProjectPaths,
     change: &mut hangar_core::SessionFileChange,
 ) -> SessionFileReality {
-    let Some(target) = authorized_change_path(project_root, &change.path) else {
+    let Some((target, entry)) = paths.check(&change.path) else {
         return set_all_edit_realities(
             change,
             reality(
@@ -2502,7 +2573,8 @@ fn compare_file_change(
             ),
         );
     };
-    if !target.exists() {
+    // What the check itself saw. Asking again by path could follow a link put there since.
+    let Some(entry) = entry else {
         return set_all_edit_realities(
             change,
             reality(
@@ -2511,8 +2583,8 @@ fn compare_file_change(
                 "The file isn't at this path in the project any more.",
             ),
         );
-    }
-    let relative = target.strip_prefix(project_root).unwrap_or(&target);
+    };
+    let relative = target.strip_prefix(paths.root()).unwrap_or(&target);
     let relative_text = relative.to_string_lossy();
     if hangar_protect::is_sensitive_path(&relative_text)
         || hangar_protect::protected_level_for_path(&relative_text).is_some()
@@ -2526,20 +2598,17 @@ fn compare_file_change(
             ),
         );
     }
-    let metadata = match fs::metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            return set_all_edit_realities(
-                change,
-                reality(
-                    "unverified",
-                    "Couldn't check",
-                    "Code Hangar couldn't look at the file as it is now.",
-                ),
-            )
-        }
+    let Some(size) = entry.size_apparent else {
+        return set_all_edit_realities(
+            change,
+            reality(
+                "unverified",
+                "Couldn't check",
+                "Code Hangar couldn't look at the file as it is now.",
+            ),
+        );
     };
-    if metadata.len() > REALITY_READ_CAP {
+    if size > REALITY_READ_CAP {
         return set_all_edit_realities(
             change,
             reality(
@@ -2708,7 +2777,8 @@ fn set_all_edit_realities(
     observed
 }
 
-pub(crate) fn authorized_change_path(root: &Path, recorded: &str) -> Option<PathBuf> {
+/// Where a recorded path points in the project folder, by its spelling alone.
+fn recorded_path_in(root: &Path, recorded: &str) -> Option<PathBuf> {
     let recorded_path = Path::new(recorded);
     // Reject lexical parent traversal before walking native ancestors. Without
     // this check, an absolute `root\\..\\outside` spelling can contain the
@@ -2719,17 +2789,31 @@ pub(crate) fn authorized_change_path(root: &Path, recorded: &str) -> Option<Path
     {
         return None;
     }
-    let candidate = if recorded_path.is_absolute() {
-        recorded_path.to_path_buf()
-    } else {
-        if recorded_path
-            .components()
-            .any(|part| matches!(part, Component::RootDir | Component::Prefix(_)))
-        {
-            return None;
-        }
-        root.join(recorded_path)
-    };
+    if recorded_path.is_absolute() {
+        return Some(recorded_path.to_path_buf());
+    }
+    if recorded_path
+        .components()
+        .any(|part| matches!(part, Component::RootDir | Component::Prefix(_)))
+    {
+        return None;
+    }
+    Some(root.join(recorded_path))
+}
+
+/// What is at `path` itself, never what a link in its place leads to. `None` when nothing is.
+fn entry_identity(path: &Path) -> Option<hangar_core::FileIdentity> {
+    fs::symlink_metadata(path)
+        .is_ok()
+        .then(|| hangar_fs::inspect_path_identity(path))
+}
+
+fn is_plain_entry(identity: &hangar_core::FileIdentity) -> bool {
+    !identity.inaccessible && !identity.is_reparse && identity.reparse_kind.is_none()
+}
+
+pub(crate) fn authorized_change_path(root: &Path, recorded: &str) -> Option<PathBuf> {
+    let candidate = recorded_path_in(root, recorded)?;
     // Bind containment first. This local-only identity walk rejects UNC and
     // mapped-drive probes, so an untrusted recorded path cannot make the later
     // ancestor validation contact a remote filesystem or cold-start WSL.
@@ -2740,14 +2824,9 @@ pub(crate) fn authorized_change_path(root: &Path, recorded: &str) -> Option<Path
     // Textual case-folding is unsafe because NTFS can distinguish `Foo` from
     // `foo` in a case-sensitive directory.
     hangar_fs::validate_local_content_ancestors(&candidate).ok()?;
-    // The entry itself, never what a link in its place leads to.
-    if fs::symlink_metadata(&candidate).is_ok() {
-        let identity = hangar_fs::inspect_path_identity(&candidate);
-        if identity.inaccessible || identity.is_reparse || identity.reparse_kind.is_some() {
-            return None;
-        }
-    }
-    Some(candidate)
+    entry_identity(&candidate)
+        .is_none_or(|identity| is_plain_entry(&identity))
+        .then_some(candidate)
 }
 
 fn reality(status: &str, label: &str, note: &str) -> SessionFileReality {
@@ -2770,6 +2849,10 @@ fn system_time_ms(value: SystemTime) -> Option<i64> {
 mod tests {
     use super::*;
     use hangar_core::{SessionChangeEdit, SessionDiffHunk, SessionDiffLine, SessionFileChange};
+
+    fn read_git_now(root: &Path) -> Result<SessionChangeSet, String> {
+        read_git_change_set(&ProjectPaths::new(root), None, Instant::now, None)
+    }
 
     #[test]
     fn local_git_runner_accepts_only_the_read_only_subcommands() {
@@ -3057,7 +3140,7 @@ mod tests {
         }
     }
 
-    fn change(path: &str) -> SessionFileChange {
+    pub(super) fn change(path: &str) -> SessionFileChange {
         SessionFileChange {
             path: path.to_string(),
             edits: vec![SessionChangeEdit {
@@ -3109,7 +3192,10 @@ mod tests {
             ("missing.txt", "file_missing"),
         ] {
             let mut file = change(path);
-            assert_eq!(compare_file_change(root.path(), &mut file).status, expected);
+            assert_eq!(
+                compare_file_change(&ProjectPaths::new(root.path()), &mut file).status,
+                expected
+            );
             assert_eq!(
                 file.edits[0]
                     .reality
@@ -3169,7 +3255,7 @@ mod tests {
         let check = |name: &str, content: &str| {
             fs::write(root.path().join(name), content).unwrap();
             let mut file = file_for(name);
-            compare_file_change(root.path(), &mut file).status
+            compare_file_change(&ProjectPaths::new(root.path()), &mut file).status
         };
         // Insertion keeping its anchor.
         assert_eq!(
@@ -3190,7 +3276,7 @@ mod tests {
         assert_eq!(check("keyed.md", &applied), "applied");
         assert_eq!(check("keyed.md", &reverted), "reverted");
         let mut keyed = file_for("keyed.md");
-        compare_file_change(root.path(), &mut keyed);
+        compare_file_change(&ProjectPaths::new(root.path()), &mut keyed);
         let shown = serde_json::to_string(&keyed).unwrap();
         assert!(
             !shown.contains("Zq3XyW9vU8tS7rQ6pO5nM4lK3jI2hG1f"),
@@ -3203,7 +3289,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut file = change("../outside.txt");
         assert_eq!(
-            compare_file_change(root.path(), &mut file).status,
+            compare_file_change(&ProjectPaths::new(root.path()), &mut file).status,
             "unverified"
         );
 
@@ -3220,6 +3306,28 @@ mod tests {
             .into_owned();
         assert!(authorized_change_path(root.path(), &absolute_traversal).is_none());
         fs::remove_file(outside).unwrap();
+    }
+
+    /// A long conversation doesn't hold back the ones after it: the other threads take them.
+    #[test]
+    fn a_thread_that_is_done_takes_the_next_conversation() {
+        let items: Vec<usize> = (0..12).collect();
+        let done = AtomicUsize::new(0);
+        map_in_order(&items, 2, |item| {
+            if *item == 0 {
+                let started = Instant::now();
+                while done.load(Ordering::SeqCst) < 11 {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(20),
+                        "the others are still waiting for the long one"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            done.fetch_add(1, Ordering::SeqCst);
+        })
+        .into_iter()
+        .for_each(|answer| answer.unwrap());
     }
 
     /// Conversations are read on several threads and their answers come back in
@@ -3241,6 +3349,18 @@ mod tests {
             items.iter().map(|item| Some(item * 10)).collect::<Vec<_>>()
         );
         assert_eq!(threads.lock().unwrap().len(), 4);
+        // One that panics loses its own answer only, whichever thread it was on.
+        let answers = map_in_order(&items, 4, |item| {
+            assert_ne!(item % 5, 0, "invented failure");
+            *item
+        });
+        assert_eq!(
+            answers,
+            items
+                .iter()
+                .map(|item| (item % 5 != 0).then_some(*item))
+                .collect::<Vec<_>>()
+        );
         // One item, or one thread: read right here.
         assert_eq!(map_in_order(&[7usize], 4, |item| item + 1), vec![Some(8)]);
     }
@@ -3249,12 +3369,12 @@ mod tests {
     fn recap_keys_preserve_case_for_missing_paths_and_normalize_separators() {
         let root = tempfile::tempdir().unwrap();
         assert_ne!(
-            recap_file_key(root.path(), "README.md"),
-            recap_file_key(root.path(), "readme.md")
+            recap_file_key(&ProjectPaths::new(root.path()), "README.md"),
+            recap_file_key(&ProjectPaths::new(root.path()), "readme.md")
         );
         assert_eq!(
-            recap_file_key(root.path(), "src\\app.ts"),
-            recap_file_key(root.path(), "src/app.ts")
+            recap_file_key(&ProjectPaths::new(root.path()), "src\\app.ts"),
+            recap_file_key(&ProjectPaths::new(root.path()), "src/app.ts")
         );
         assert_ne!(
             session_reference_key(r"C:\AI\README.jsonl#chat=1"),
@@ -3296,8 +3416,8 @@ mod tests {
             return;
         }
 
-        let upper_key = recap_file_key(&project, "README.md");
-        let lower_key = recap_file_key(&project, "readme.md");
+        let upper_key = recap_file_key(&ProjectPaths::new(&project), "README.md");
+        let lower_key = recap_file_key(&ProjectPaths::new(&project), "readme.md");
         assert_ne!(upper_key, lower_key);
         assert_ne!(
             crate::comparable_local_path(&upper),
@@ -3326,7 +3446,8 @@ mod tests {
         change_set.added_lines = 4;
         change_set.removed_lines = 4;
 
-        let safe = ledger_safe_change_set(&change_set, root.path());
+        let paths = ProjectPaths::new(root.path());
+        let safe = ledger_safe_change_set(&change_set, &paths);
         assert_eq!(safe.files.len(), 1);
         assert_eq!(safe.files[0].path, "safe.txt");
         assert_eq!(safe.edit_count, 1);
@@ -3334,17 +3455,140 @@ mod tests {
 
         // Saved Git changes keep that the file had another name, which the disk forgets.
         let mut git = safe.clone();
-        note_other_names(&mut git, root.path());
+        note_other_names(&mut git, &paths);
         assert!(!git.files[0].had_other_names);
         fs::hard_link(
             root.path().join("safe.txt"),
             root.path().join("other-name.txt"),
         )
         .unwrap();
-        note_other_names(&mut git, root.path());
+        note_other_names(&mut git, &paths);
         assert!(git.files[0].had_other_names);
         // A conversation's changes don't: the same ones would be saved, and counted, again.
-        assert_eq!(ledger_safe_change_set(&change_set, root.path()), safe);
+        assert_eq!(ledger_safe_change_set(&change_set, &paths), safe);
+    }
+
+    /// A project with 40 files in Git, scanned into a list of its own.
+    #[cfg(windows)]
+    fn scanned_git_project(folder: &Path) -> (crate::AppState, i64, i64) {
+        let git = |args: &[&str]| {
+            let done = Command::new("git")
+                .arg("-C")
+                .arg(folder)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        };
+        for index in 0..40 {
+            fs::write(folder.join(format!("f{index:02}.md")), "before\n").unwrap();
+        }
+        git(&["init", "--quiet"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "first"]);
+        let state = crate::AppState::memory().unwrap();
+        let root = crate::roots_add(&state, folder.to_string_lossy().into_owned()).unwrap();
+        let job = crate::scan_start(&state, Some(vec![root.id]), Some("balanced".into())).unwrap();
+        let started = Instant::now();
+        while crate::scan_status(&state, job.clone()).unwrap().state == "running" {
+            assert!(started.elapsed() < Duration::from_secs(120));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.wait_for_background_work(Duration::from_secs(60)), 0);
+        let project = state
+            .db()
+            .unwrap()
+            .project_id_for_root_path(&root.path)
+            .unwrap()
+            .unwrap();
+        (state, root.id, project)
+    }
+
+    /// Opening What changed again reads only the files that changed. Everything a person
+    /// confirms, and every answer to an AI app, still reads them all.
+    #[cfg(windows)]
+    #[test]
+    fn only_the_screen_remembers_what_it_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let (state, root_id, project) = scanned_git_project(folder.path());
+        // What was written a moment ago is never remembered.
+        thread::sleep(Duration::from_millis(2_500));
+        let project_folder = project_root(&state, project).unwrap();
+        let files_read = |work: &dyn Fn()| {
+            let seen = || git_snapshot::deadline_tests::seen_under(&project_folder).len();
+            let before = seen();
+            work();
+            seen() - before
+        };
+        let shown = || {
+            project_recap(&state, project, Vec::new())
+                .unwrap()
+                .files
+                .into_iter()
+                .map(|file| file.path)
+                .collect::<Vec<_>>()
+        };
+        let open = || assert!(shown().is_empty());
+        assert_eq!(files_read(&open), 40);
+        assert_eq!(files_read(&open), 0);
+        assert_eq!(
+            files_read(&|| {
+                project_git_change_set(&state, project).unwrap();
+            }),
+            0
+        );
+
+        // A review mark and an edit's question.
+        assert_eq!(
+            files_read(&|| {
+                read_git_change_set_to_confirm(&project_folder).unwrap();
+            }),
+            40
+        );
+        // A summary to share, or anything else that isn't the screen.
+        assert_eq!(
+            files_read(&|| {
+                build_project_recap(&state, project, Vec::new(), false).unwrap();
+            }),
+            40
+        );
+        assert_eq!(
+            files_read(&|| {
+                let _app = hangar_core::AiCausedQuestions::begin_for_app("Test");
+                project_recap(&state, project, Vec::new()).unwrap();
+            }),
+            40
+        );
+
+        // Changed with the same size and its old write time put back.
+        let changed = folder.path().join("f07.md");
+        let written = fs::metadata(&changed).unwrap().modified().unwrap();
+        fs::write(&changed, "after!\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+        assert_eq!(
+            files_read(&|| assert_eq!(shown(), ["f07.md"])),
+            1,
+            "only the changed file is read"
+        );
+
+        // The same state of Git isn't saved again by looking at it again.
+        let newest_saved = || project_review_ledger(&state, project, 100).unwrap()[0].id;
+        let saved = newest_saved();
+        assert_eq!(shown(), ["f07.md"]);
+        assert_eq!(newest_saved(), saved);
+
+        // Removing the project forgets it.
+        assert!(!state.review_memory.is_empty());
+        crate::roots_unregister(&state, root_id).unwrap();
+        assert!(state.review_memory.is_empty());
     }
 
     #[test]
@@ -3552,8 +3796,13 @@ mod tests {
         git(root.path(), &["commit", "--quiet", "-m", "reviewed change"]);
 
         let fixed_now = Instant::now();
-        let result =
-            read_git_change_set_with_clock(root.path(), Some(&baseline), || fixed_now).unwrap();
+        let result = read_git_change_set(
+            &ProjectPaths::new(root.path()),
+            Some(&baseline),
+            || fixed_now,
+            None,
+        )
+        .unwrap();
         assert_eq!(result.coverage.level, "full");
         assert!(result.coverage.note.contains("commits since"));
         assert_eq!(result.files.len(), 1);
@@ -3611,7 +3860,7 @@ mod tests {
         );
         fs::remove_file(&marker).unwrap();
 
-        let result = read_git_change_set(root.path(), None).unwrap();
+        let result = read_git_now(root.path()).unwrap();
         assert!(result.files.iter().any(|file| file.path == "untracked.txt"));
         assert!(
             !marker.exists(),
@@ -3675,7 +3924,7 @@ mod tests {
             )
             .unwrap();
             fs::write(root.path().join("tracked.txt"), "changed locally\n").unwrap();
-            let result = read_git_change_set(root.path(), None).unwrap();
+            let result = read_git_now(root.path()).unwrap();
             assert!(!marker.exists(), "{filter} filter executed");
             assert!(result.files.iter().any(|f| f.path == "tracked.txt"
                 && f.edits.iter().any(|e| e
@@ -3706,7 +3955,7 @@ mod tests {
 
         // Nothing changed, the text file has Windows line endings now: complete, nothing listed.
         fs::write(root.path().join("notes.md"), "line one\r\nline two\r\n").unwrap();
-        let clean = read_git_change_set(root.path(), None).unwrap();
+        let clean = read_git_now(root.path()).unwrap();
         assert!(clean.files.is_empty(), "{:?}", clean.files);
         assert_ne!(clean.coverage.label, "Git changes (not all shown)");
 
@@ -3716,12 +3965,12 @@ mod tests {
             [0x89u8, b'P', b'N', b'G', 0, 9, 9],
         )
         .unwrap();
-        let binary = read_git_change_set(root.path(), None).unwrap();
+        let binary = read_git_now(root.path()).unwrap();
         assert_eq!(binary.coverage.label, "Git changes (not all shown)");
 
         // A changed text file is shown.
         fs::write(root.path().join("notes.md"), "line one\nline three\n").unwrap();
-        let text = read_git_change_set(root.path(), None).unwrap();
+        let text = read_git_now(root.path()).unwrap();
         assert!(
             text.files
                 .iter()
@@ -3729,6 +3978,110 @@ mod tests {
             "{:?}",
             text.files
         );
+    }
+
+    /// What is never compared is said for what it is and counted; "more than Code Hangar reads
+    /// at once" is kept for that alone.
+    #[test]
+    fn files_never_compared_are_counted_with_their_own_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path();
+        git(folder, &["init", "--quiet"]);
+        git(folder, &["config", "user.name", "Code Hangar Test"]);
+        git(folder, &["config", "user.email", "test@example.invalid"]);
+        git(folder, &["config", "core.autocrlf", "false"]);
+        fs::write(folder.join("notes.md"), "one\n").unwrap();
+        fs::write(folder.join("shared.md"), "one\n").unwrap();
+        fs::write(folder.join("logo.png"), [0x89u8, b'P', 0, 1]).unwrap();
+        fs::write(folder.join(".env"), "NAME=value\n").unwrap();
+        // An example's name isn't private: it is compared like any other file.
+        fs::write(folder.join(".env.example"), "NAME=\n").unwrap();
+        git(folder, &["add", "--all"]);
+        git(folder, &["commit", "--quiet", "-m", "fixture"]);
+        let seen = || {
+            let changes = read_git_now(folder).unwrap();
+            assert_eq!(changes.coverage.label, "Git changes (not all shown)");
+            assert!(
+                !changes.coverage.note.contains("more Git changes than"),
+                "{}",
+                changes.coverage.note
+            );
+            changes
+        };
+
+        // Nothing changed, and one tracked file has a private name.
+        let one = seen();
+        assert!(one.files.is_empty(), "{:?}", one.files);
+        assert!(
+            one.coverage.note.contains(
+                " Never compared, because its name is private or protected: 1 file. Code Hangar"
+            ),
+            "{}",
+            one.coverage.note
+        );
+
+        // The same file twice (tracked and in the last commit) and a new one: two files.
+        fs::write(folder.join(".env.local"), "NAME=value\n").unwrap();
+        // A name Windows can't have, a link, another repository and a changed picture.
+        git(folder, &["config", "core.protectNTFS", "false"]);
+        let id = "ce013625030ba8dba906f756967f9e9ca394464a";
+        for (mode, name) in [
+            ("100644", "q\"uote.md"),
+            ("120000", "link"),
+            ("160000", "sub"),
+        ] {
+            git(
+                folder,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("{mode},{id},{name}"),
+                ],
+            );
+        }
+        fs::write(folder.join("logo.png"), [0x89u8, b'P', 0, 2]).unwrap();
+        let note = seen().coverage.note;
+        assert!(
+            note.contains(" Never compared, because their names are private or protected: 2 files. Never compared, because its name has characters Code Hangar doesn't accept: 1 file. Not compared: 1 symbolic link, 1 submodule, 1 file that is binary, very large or unreadable. Code Hangar"),
+            "{note}"
+        );
+
+        // A merge conflict: counted, and not shown as if the file had been deleted.
+        git(
+            folder,
+            &["rm", "--quiet", "--cached", "link", "sub", "q\"uote.md"],
+        );
+        git(folder, &["checkout", "--quiet", "--", "logo.png"]);
+        git(folder, &["checkout", "--quiet", "-b", "theirs"]);
+        fs::write(folder.join("shared.md"), "theirs\n").unwrap();
+        git(folder, &["commit", "--quiet", "-am", "theirs"]);
+        git(folder, &["checkout", "--quiet", "-"]);
+        fs::write(folder.join("shared.md"), "ours\n").unwrap();
+        git(folder, &["commit", "--quiet", "-am", "ours"]);
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(folder)
+            .args(["merge", "theirs"])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "{merge:?}");
+        fs::write(folder.join("notes.md"), "two\n").unwrap();
+        let conflict = seen();
+        assert!(
+            conflict
+                .coverage
+                .note
+                .contains(" Not compared: 1 file with a merge conflict. Code Hangar"),
+            "{}",
+            conflict.coverage.note
+        );
+        let paths: Vec<&str> = conflict
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(paths, ["notes.md"]);
     }
 
     #[test]
@@ -3795,7 +4148,7 @@ mod tests {
             "edited after the fixture\n",
         )
         .unwrap();
-        let result = read_git_change_set(root.path(), None).unwrap();
+        let result = read_git_now(root.path()).unwrap();
         assert_ne!(result.coverage.level, "full");
         assert!(!marker.exists());
     }

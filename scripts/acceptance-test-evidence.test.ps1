@@ -931,7 +931,7 @@ try {
       [string]$_.Item1.SafeGetValue()
     } | Sort-Object)
     $expectedNative = @(
-      'AR','CC','CXX','INCLUDE','LIB','LIBPATH','RC','RUSTC','RUSTUP_TOOLCHAIN',
+      'AR','CC','CXX','INCLUDE','LIB','LIBPATH','OPENSSL_RUST_USE_NASM','RC','RUSTC','RUSTUP_TOOLCHAIN',
       'UniversalCRTSdkDir','UCRTVersion','VCINSTALLDIR','VCToolsInstallDir',
       'WindowsSdkDir','WindowsSDKVersion'
     ) | Sort-Object
@@ -952,6 +952,12 @@ try {
     if ($trustedPaths[0].Extent.Text -notmatch '\$acceptanceToolchain\.Perl') {
       throw 'Acceptance no longer carries independently resolved native Perl to its sanitized child PATH.'
     }
+    if ($trustedPaths[0].Extent.Text -notmatch '\$acceptanceToolchain\.Nasm\)\s*\)$') {
+      throw 'Acceptance no longer carries the release assembler, last, to its sanitized child PATH.'
+    }
+    $assembler = @($nativeMap.KeyValuePairs | Where-Object { $_.Item1.SafeGetValue() -ceq 'OPENSSL_RUST_USE_NASM' })
+    Assert-QaEqual $assembler.Count 1
+    Assert-QaEqual $assembler[0].Item2.SafeGetValue() '1'
     $dynamicNativeAssignments = @($qaAst.FindAll({
       param($node)
       $node -is [Management.Automation.Language.AssignmentStatementAst] -and

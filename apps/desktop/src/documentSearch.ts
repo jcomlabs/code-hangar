@@ -45,6 +45,25 @@ interface DocumentSearchCriteria {
 /** Docs (indexed) · + code (read live) · + AI conversations · everything, databases included. */
 export type DocumentSearchLevel = "docs" | "code" | "conversations" | "everything";
 
+/**
+ * What to say when a search ended before it read every code file: few results may then mean
+ * files not read, not files without these words. `null` when every code file was read, when
+ * the list is full (it says so itself), and for Search everything, which reads them again.
+ */
+export function codeFilesNotReadNote({ truncated, shown, limit, level, oneProject, folder }: {
+  truncated: boolean;
+  shown: number;
+  limit: number;
+  level: DocumentSearchLevel;
+  oneProject: boolean;
+  /** The folder typed under More filters. */
+  folder: string;
+}): string | null {
+  if (!truncated || shown >= limit || level === "everything") return null;
+  if (oneProject && folder.trim()) return "Code Hangar didn't get to every code file. Choose a smaller folder under More filters.";
+  return `Code Hangar didn't get to every code file. ${oneProject ? "Add" : "Search one project, or add"} a folder under More filters.`;
+}
+
 interface OrphanSearchCriteria {
   mode: "lost" | "assets";
   scope: ProjectCatalogScope;

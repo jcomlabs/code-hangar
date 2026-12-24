@@ -1723,7 +1723,7 @@ fn app_list_evidence(
     project_id: i64,
     from_hangar: bool,
 ) -> Result<EvidenceBundle, String> {
-    let project = crate::projects_list_lite(state)?
+    let project = crate::projects_list_lite_current(state)?
         .into_iter()
         .find(|project| project.id == project_id)
         .ok_or("Code Hangar can't find that project any more. Nothing was sent.")?;
@@ -3781,6 +3781,29 @@ mod tests {
         .contains("can't find that project"));
         assert_eq!(app_label("claude"), Some("Claude Code"));
         assert_eq!(app_label("something-else"), None);
+        finish_owned_test_dir(root).unwrap();
+    }
+
+    /// Recent use is a reason against removing the project from the AI apps, so it is what they
+    /// say now, not what the window still shows from a while ago.
+    #[test]
+    fn app_list_evidence_never_rests_on_an_old_answer_about_recent_use() {
+        let (state, root, _) = dependency_folder();
+        let project = root.join(PROJECT_NAME);
+        crate::remember_past_app_use(&state, &project.to_string_lossy());
+        let shown = crate::projects_list_lite(&state)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.id == PROJECT)
+            .unwrap();
+        assert!(shown.is_current, "the window shows what it knew");
+
+        let evidence = app_list_evidence(&state, PROJECT, false).unwrap();
+        assert!(evidence.blockers.is_empty(), "{:?}", evidence.blockers);
+        assert!(
+            !evidence.coverage_complete,
+            "no AI app lists the project now"
+        );
         finish_owned_test_dir(root).unwrap();
     }
 

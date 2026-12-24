@@ -217,6 +217,11 @@ foreach ($needle in @(
 }
 Assert-True ($hook -notmatch '(?im)WriteReg(?:Str|ExpandStr|DWORD)\s+HKLM\s+"Environment"') 'Connector PATH hook must never write the machine PATH.'
 Assert-True ($hook -notmatch '(?im)DeleteRegKey\s+HKCU\s+"Environment"') 'Connector PATH hook must never delete the user Environment key.'
+$postInstall = $hook.Substring($hook.IndexOf('!macro NSIS_HOOK_POSTINSTALL', [System.StringComparison]::Ordinal))
+$postInstall = $postInstall.Substring(0, $postInstall.IndexOf('!macroend', [System.StringComparison]::Ordinal))
+Assert-True ($postInstall -notmatch '(?m)^\s*Abort\b') 'A PATH that cannot be changed must not end the installation: the app works without the command.'
+$pathNotice = $postInstall.IndexOf("MessageBox MB_OK|MB_ICONINFORMATION `"Code Hangar AI Connector is installed, but", [System.StringComparison]::Ordinal)
+Assert-True ($pathNotice -gt $postInstall.IndexOf('!insertmacro CODEHANGAR_UNLOCK_SHELL', [System.StringComparison]::Ordinal)) 'The PATH notice must open only after the lock both editions share is released.'
 Assert-True ($packaging.Contains("if (`$Edition -eq 'Connector') { '!define CODEHANGAR_CONNECTOR_EDITION 1' }", [System.StringComparison]::Ordinal)) 'Generated NSIS hook must define Connector PATH integration only for Connector.'
 
 $entry = 'C:\Apps\Code Hangar AI Connector'

@@ -87,7 +87,7 @@ import {
   deepScanStoppingNote,
   deepScanTerminalPresentation
 } from "./deepScanState";
-import { sessionBytesForMatch, sessionFromSearchHit, sessionReloadForMatch, documentSearchCriteriaKey, duplicateSearchCriteriaKey, orphanSearchCriteriaKey, projectPickerInputStatus, resolveProjectPickerInput, retainRunningDuplicateConfirmations, scopeForDiscoveryEntry, scopeForDocumentSearchEntry } from "./documentSearch";
+import { codeFilesNotReadNote, sessionBytesForMatch, sessionFromSearchHit, sessionReloadForMatch, documentSearchCriteriaKey, duplicateSearchCriteriaKey, orphanSearchCriteriaKey, projectPickerInputStatus, resolveProjectPickerInput, retainRunningDuplicateConfirmations, scopeForDiscoveryEntry, scopeForDocumentSearchEntry } from "./documentSearch";
 import { relinkDiscoveredSessions } from "./deepScanRelink";
 import { draftQuestionName, fileDraftKey, hasDraftChanges } from "./fileDrafts";
 import { confirmFileDraftDiscard, getFileDraftSnapshot, useFileDrafts } from "./fileDraftStore";
@@ -5150,9 +5150,12 @@ export function App() {
       visibleHits = merged.hits;
       setDocumentHits(visibleHits);
       setCodeSearchTruncated(truncated);
-      showSearchStatus(truncated
+      const notRead = codeFilesNotReadNote({
+        truncated, shown: visibleHits.length, limit: documentLimit, level: documentSearchLevel, oneProject: effectiveProjectId !== null, folder: effectivePathFilter
+      });
+      showSearchStatus(notRead ?? (truncated && visibleHits.length >= documentLimit
         ? `Showing the first ${visibleHits.length} search results.`
-        : `Search inside files found ${added} code file${added === 1 ? "" : "s"} too.`);
+        : `Search inside files found ${added} code file${added === 1 ? "" : "s"} too.`));
       if (truncated && visibleHits.length >= documentLimit) return;
     } catch (error) {
       if (searchSeq !== documentSearchSeq.current) return;
@@ -7907,6 +7910,33 @@ export function App() {
       unlisten?.();
     };
   }, [setScanStatus]);
+
+  // The project list comes with the AI app marks it had, without waiting for the apps' own
+  // lists. When those turn out to say something else, the list is read once more.
+  useEffect(() => {
+    if (!hasTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("project-apps-changed", () => {
+      const ticket = projectListOrderRef.current.issue();
+      void api.projectsListLite()
+        .then((loaded) => {
+          // Viewer hides the list and reads it again when it closes.
+          if (disposed || resettingRef.current || shellViewerRef.current) return;
+          if (!projectListOrderRef.current.accept(ticket)) return;
+          setProjects(loaded);
+          setProjectsFromCache(false);
+        })
+        .catch(() => undefined);
+    }).then((release) => {
+      if (disposed) release();
+      else unlisten = release;
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     // The first read of a shell-supplied file is DB-independent. Drain as soon

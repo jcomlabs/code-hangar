@@ -9,14 +9,89 @@ const UNCHANGED_CHECK_CAP: usize = 5_000;
 const TEXT_CAP: u64 = 192 * 1024;
 type Entries = BTreeMap<String, String>;
 
+/// What a reading left out, by reason: each is said in its own words, so a file with a private
+/// name never reads as "too many changes".
+#[derive(Default)]
+struct Incomplete {
+    /// More than is read at once, out of time, or an answer from Git that isn't understood.
+    limit: bool,
+    private: BTreeSet<String>,
+    odd_names: BTreeSet<String>,
+    links: BTreeSet<String>,
+    submodules: BTreeSet<String>,
+    conflicts: BTreeSet<String>,
+    not_text: BTreeSet<String>,
+}
+
+impl Incomplete {
+    /// Counts a path [`allowed_path`] refuses.
+    fn refused_name(&mut self, path: &str) {
+        if private_name(path) {
+            self.private.insert(path.to_owned());
+        } else {
+            self.odd_names.insert(path.to_owned());
+        }
+    }
+
+    /// The files that were never compared: how many and why. Empty when there are none.
+    fn never_compared(&self) -> String {
+        let mut said = String::new();
+        for (files, one, many) in [
+            (
+                &self.private,
+                "its name is private or protected",
+                "their names are private or protected",
+            ),
+            (
+                &self.odd_names,
+                "its name has characters Code Hangar doesn't accept",
+                "their names have characters Code Hangar doesn't accept",
+            ),
+        ] {
+            let _ = match files.len() {
+                0 => Ok(()),
+                1 => write!(said, " Never compared, because {one}: 1 file."),
+                count => write!(said, " Never compared, because {many}: {count} files."),
+            };
+        }
+        let kinds: Vec<String> = [
+            (&self.links, "symbolic link", "symbolic links"),
+            (&self.submodules, "submodule", "submodules"),
+            (
+                &self.conflicts,
+                "file with a merge conflict",
+                "files with merge conflicts",
+            ),
+            (
+                &self.not_text,
+                "file that is binary, very large or unreadable",
+                "files that are binary, very large or unreadable",
+            ),
+        ]
+        .into_iter()
+        .filter(|(files, ..)| !files.is_empty())
+        .map(|(files, one, many)| {
+            let count = files.len();
+            format!("{count} {}", if count == 1 { one } else { many })
+        })
+        .collect();
+        if !kinds.is_empty() {
+            let _ = write!(said, " Not compared: {}.", kinds.join(", "));
+        }
+        said
+    }
+}
+
 pub(super) fn read(
-    root: &Path,
+    paths: &ProjectPaths,
     reviewed_head: Option<&str>,
-    now: impl Fn() -> Instant,
+    now: impl Fn() -> Instant + Sync,
+    earlier: Option<&Remembering<'_>>,
 ) -> Result<SessionChangeSet, String> {
+    let root = paths.root();
     let deadline = now() + GIT_TIMEOUT;
     let deadline_reached = || now() >= deadline;
-    let mut incomplete = false;
+    let mut incomplete = Incomplete::default();
     let timing = std::env::var_os("CODEHANGAR_TIMING").is_some();
     let started = Instant::now();
     let blobs = std::cell::Cell::new(0usize);
@@ -62,7 +137,7 @@ pub(super) fn read(
         prefetch: &prefetch,
         done: &forget,
     };
-    let committed_now = match head.as_deref() {
+    let mut committed_now = match head.as_deref() {
         Some(oid) => entries(&git, root, Some(oid), &mut incomplete)?,
         None => Entries::new(),
     };
@@ -73,10 +148,9 @@ pub(super) fn read(
         Some(oid) => match entries(&git, root, Some(oid), &mut incomplete) {
             Ok(previous) => compare(
                 &blob_reader,
-                root,
+                None,
                 &previous,
                 &committed_now,
-                false,
                 deadline_reached,
                 &mut incomplete,
             ),
@@ -91,22 +165,32 @@ pub(super) fn read(
         }
     };
     lap("since review");
+    // A file with a merge conflict isn't in `index`: beside the last commit it would read as
+    // deleted.
+    committed_now.retain(|path, _| !incomplete.conflicts.contains(path));
     let staged = compare(
         &blob_reader,
-        root,
+        None,
         &committed_now,
         &index,
-        false,
         deadline_reached,
         &mut incomplete,
     );
     lap("staged");
+    // The check on disk must leave time to compare the files it finds changed: one that used up
+    // all of it would show none of them. It gets five eighths of what is left (5 of the 8
+    // seconds when Git answered at once).
+    let started = now();
+    let check_ends = started + deadline.saturating_duration_since(started) * 5 / 8;
     let working = compare(
         &blob_reader,
-        root,
+        Some(&DiskCheck {
+            project: paths,
+            out_of_time: &|| now() >= check_ends,
+            earlier,
+        }),
         &index,
         &index,
-        true,
         deadline_reached,
         &mut incomplete,
     );
@@ -117,17 +201,18 @@ pub(super) fn read(
         root,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )?;
-    incomplete |= untracked.truncated;
+    incomplete.limit |= untracked.truncated;
     lap("untracked");
-    let untracked_paths = untracked
-        .text
-        .split('\0')
-        .filter(|path| allowed_path(path))
-        .take(FILE_CAP)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    incomplete |=
-        untracked.text.split('\0').filter(|p| !p.is_empty()).count() > untracked_paths.len();
+    let mut untracked_paths = Vec::new();
+    for path in untracked.text.split('\0').filter(|path| !path.is_empty()) {
+        if !allowed_path(path) {
+            incomplete.refused_name(path);
+        } else if untracked_paths.len() < FILE_CAP {
+            untracked_paths.push(path.to_owned());
+        } else {
+            incomplete.limit = true;
+        }
+    }
     let mut result = super::super::session_changes::build_git_change_set(
         format!("git:{}", root.to_string_lossy()),
         super::super::session_changes::GitChangeEvidence {
@@ -135,7 +220,8 @@ pub(super) fn read(
             staged_patch: &staged,
             working_patch: &working,
             untracked_paths: &untracked_paths,
-            output_truncated: incomplete,
+            output_truncated: incomplete.limit,
+            never_compared: &incomplete.never_compared(),
             committed_since_requested: requested,
             committed_since_unavailable: unavailable,
         },
@@ -155,25 +241,29 @@ fn allowed_path(path: &str) -> bool {
         && !path
             .split('/')
             .any(|part| part.eq_ignore_ascii_case(".git"))
-        && !hangar_protect::is_sensitive_path(path)
-        && hangar_protect::protected_level_for_path(path).is_none()
+        && !private_name(path)
+}
+
+fn private_name(path: &str) -> bool {
+    hangar_protect::is_sensitive_path(path)
+        || hangar_protect::protected_level_for_path(path).is_some()
 }
 
 fn entries(
     git: &GitSession,
     root: &Path,
     revision: Option<&str>,
-    incomplete: &mut bool,
+    incomplete: &mut Incomplete,
 ) -> Result<Entries, String> {
     let output = match revision {
         Some(oid) => run_git_in(git, root, &["ls-tree", "-r", "-z", oid])?,
         None => run_git_in(git, root, &["ls-files", "--stage", "-z"])?,
     };
-    *incomplete |= output.truncated;
+    incomplete.limit |= output.truncated;
     let mut result = Entries::new();
     for record in output.text.split('\0').filter(|record| !record.is_empty()) {
         let Some((metadata, path)) = record.split_once('\t') else {
-            *incomplete = true;
+            incomplete.limit = true;
             continue;
         };
         let fields = metadata.split_whitespace().collect::<Vec<_>>();
@@ -182,16 +272,28 @@ fn entries(
         } else {
             fields.get(1)
         };
-        if fields.len() != 3
-            || !matches!(fields[0], "100644" | "100755")
-            || (revision.is_none() && fields[2] != "0")
-            || !allowed_path(path)
-            || !oid.is_some_and(|oid| valid_git_oid(oid))
-        {
-            *incomplete = true;
+        let Some(oid) = oid.filter(|oid| fields.len() == 3 && valid_git_oid(oid)) else {
+            incomplete.limit = true;
             continue;
+        };
+        if !allowed_path(path) {
+            incomplete.refused_name(path);
+        } else if revision.is_none() && fields[2] != "0" {
+            incomplete.conflicts.insert(path.to_owned());
+        } else {
+            match fields[0] {
+                "100644" | "100755" => {
+                    result.insert(path.to_owned(), (*oid).to_owned());
+                }
+                "120000" => {
+                    incomplete.links.insert(path.to_owned());
+                }
+                "160000" => {
+                    incomplete.submodules.insert(path.to_owned());
+                }
+                _ => incomplete.limit = true,
+            }
         }
-        result.insert(path.to_owned(), (*oid.unwrap()).to_owned());
     }
     Ok(result)
 }
@@ -320,8 +422,8 @@ fn blobs_at_once(
     answers
 }
 
-fn disk(root: &Path, path: &str) -> Result<String, String> {
-    disk_raw(root, path).map(|text| text.replace("\r\n", "\n"))
+fn disk_text(paths: &ProjectPaths, path: &str) -> Result<String, String> {
+    disk_raw(paths, path).map(|text| text.replace("\r\n", "\n"))
 }
 
 /// Git's id for a blob with these bytes (SHA-1 repositories): sha1("blob <len>\0" + bytes),
@@ -358,8 +460,8 @@ fn git_blob_id(_bytes: &[u8]) -> Option<String> {
 const BYTES_CHECK_CAP: u64 = 64 * 1024 * 1024;
 
 /// What the folder says about one tracked file, before Git is asked anything.
-#[derive(Debug, PartialEq, Eq)]
-enum OnDisk {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnDisk {
     /// Byte-for-byte the indexed blob (allowing CRLF for LF, as the comparison does).
     Unchanged,
     /// A text file that may have changed: compare it the full way.
@@ -367,15 +469,26 @@ enum OnDisk {
     /// A binary or very large file that changed: it can't be shown as a diff, and asking
     /// Git for its blob would only fail more slowly.
     CannotShow,
+    /// The check's time was over before this file's turn.
+    NotChecked,
+}
+
+/// How the tracked files are checked on disk, when the folder itself is compared.
+struct DiskCheck<'a> {
+    project: &'a ProjectPaths,
+    /// The check's own share of the time is over: no other file is read for it.
+    out_of_time: &'a (dyn Fn() -> bool + Sync),
+    /// What earlier readings found, when this one may use it: the What changed screen only.
+    earlier: Option<&'a Remembering<'a>>,
 }
 
 /// Any doubt (a SHA-256 repository, an unreadable or online-only file) answers Compare, so
 /// the file goes the full way exactly as before.
-fn on_disk(root: &Path, path: &str, indexed: Option<&String>) -> OnDisk {
+fn on_disk(paths: &ProjectPaths, path: &str, indexed: Option<&String>) -> OnDisk {
     let Some(oid) = indexed.filter(|oid| oid.len() == 40) else {
         return OnDisk::Compare;
     };
-    let Ok(bytes) = disk_bytes(root, path) else {
+    let Ok(bytes) = disk_bytes(paths, path) else {
         return OnDisk::Compare;
     };
     let matches = |bytes: &[u8]| git_blob_id(bytes).is_some_and(|id| id.eq_ignore_ascii_case(oid));
@@ -404,86 +517,76 @@ fn on_disk(root: &Path, path: &str, indexed: Option<&String>) -> OnDisk {
 /// the calling thread after the workers are done.
 const PARALLEL_BYTES_CAP: u64 = 8 * 1024 * 1024;
 
-/// Test record of which thread checked which file (root and path), so tests can tell
+/// Test record of which thread read which file (root and path), so tests can tell
 /// a skipped check and a check kept off the workers.
 #[cfg(test)]
 static ON_DISK_SEEN: std::sync::Mutex<Vec<(std::path::PathBuf, String, std::thread::ThreadId)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// [`on_disk`], recorded in tests.
-fn on_disk_checked(root: &Path, path: &str, indexed: Option<&String>) -> OnDisk {
-    #[cfg(test)]
-    if let Ok(mut seen) = ON_DISK_SEEN.lock() {
-        seen.push((
-            root.to_path_buf(),
-            path.to_string(),
-            std::thread::current().id(),
-        ));
+/// [`on_disk`] while there is time for it, or what an earlier reading found. Recorded in tests.
+fn on_disk_checked(disk: &DiskCheck<'_>, path: &str, indexed: Option<&String>) -> OnDisk {
+    if (disk.out_of_time)() {
+        return OnDisk::NotChecked;
     }
-    on_disk(root, path, indexed)
+    let read = || {
+        #[cfg(test)]
+        if let Ok(mut seen) = ON_DISK_SEEN.lock() {
+            seen.push((
+                disk.project.root().to_path_buf(),
+                path.to_string(),
+                std::thread::current().id(),
+            ));
+        }
+        on_disk(disk.project, path, indexed)
+    };
+    let (Some(earlier), Some(oid)) = (disk.earlier, indexed) else {
+        return read();
+    };
+    match disk.project.authorized(path) {
+        Some(target) => earlier.tracked_file(path, &target, oid, read),
+        None => read(),
+    }
 }
 
 /// The file is larger than [`PARALLEL_BYTES_CAP`]: a worker leaves it to the calling
 /// thread. Read from the folder's own record; any doubt leaves it to the workers, whose
 /// read is still bounded by [`BYTES_CHECK_CAP`].
-fn too_large_for_a_worker(root: &Path, path: &str) -> bool {
-    authorized_change_path(root, path)
+fn too_large_for_a_worker(paths: &ProjectPaths, path: &str) -> bool {
+    paths
+        .authorized(path)
         .and_then(|target| fs::symlink_metadata(target).ok())
         .is_some_and(|meta| meta.is_file() && meta.len() > PARALLEL_BYTES_CAP)
 }
 
 /// [`on_disk`] for each of `paths`, in order, worked out on up to eight threads. Files
 /// over [`PARALLEL_BYTES_CAP`] are checked one at a time on this thread afterwards.
-fn on_disk_all(root: &Path, before: &Entries, paths: Vec<&String>) -> Vec<OnDisk> {
+fn on_disk_all(disk: &DiskCheck<'_>, before: &Entries, paths: &[&String]) -> Vec<OnDisk> {
     const THREADS: usize = 8;
+    let check = |path: &str| on_disk_checked(disk, path, before.get(path));
     if paths.len() < 2 * THREADS {
-        return paths
-            .iter()
-            .map(|path| on_disk_checked(root, path, before.get(*path)))
-            .collect();
+        return paths.iter().map(|path| check(path)).collect();
     }
-    let chunk = paths.len().div_ceil(THREADS);
-    let answers: Vec<Option<OnDisk>> = std::thread::scope(|scope| {
-        let workers: Vec<_> = paths
-            .chunks(chunk)
-            .map(|part| {
-                let handle = scope.spawn(move || {
-                    part.iter()
-                        .map(|path| {
-                            (!too_large_for_a_worker(root, path))
-                                .then(|| on_disk_checked(root, path, before.get(*path)))
-                        })
-                        .collect::<Vec<_>>()
-                });
-                (part.len(), handle)
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|(files, worker)| {
-                // A worker that panicked answers Compare for each of its files: they go
-                // the full way, as any doubt does.
-                worker
-                    .join()
-                    .unwrap_or_else(|_| (0..files).map(|_| Some(OnDisk::Compare)).collect())
-            })
-            .collect()
-    });
-    answers
-        .into_iter()
-        .zip(paths)
-        .map(|(answer, path)| {
-            answer.unwrap_or_else(|| on_disk_checked(root, path, before.get(path)))
-        })
-        .collect()
+    map_in_order(paths, THREADS, |path| {
+        ((disk.out_of_time)() || !too_large_for_a_worker(disk.project, path)).then(|| check(path))
+    })
+    .into_iter()
+    .zip(paths)
+    .map(|(answer, path)| match answer {
+        Some(Some(answer)) => answer,
+        Some(None) => check(path),
+        // A check that panicked: the file goes the full way, as any doubt does.
+        None => OnDisk::Compare,
+    })
+    .collect()
 }
 
-/// The file's bytes, read the same no-recall way as `disk`, for files up to
+/// The file's bytes, read the same no-recall way as `disk_text`, for files up to
 /// `BYTES_CHECK_CAP`. A link, folder, missing or online-only file is an error.
-fn disk_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
+fn disk_bytes(paths: &ProjectPaths, path: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let target =
-        authorized_change_path(root, path).ok_or("This path is outside the project folder")?;
+    let target = paths
+        .authorized(path)
+        .ok_or("This path is outside the project folder")?;
     let meta = fs::symlink_metadata(&target).map_err(|error| error.to_string())?;
     if !meta.is_file() || meta.len() > BYTES_CHECK_CAP {
         return Err("Unsupported file".into());
@@ -503,9 +606,10 @@ fn disk_bytes(root: &Path, path: &str) -> Result<Vec<u8>, String> {
 
 /// The file's text exactly as it is on disk (no line-ending change), read the same
 /// no-recall way the comparison reads it.
-fn disk_raw(root: &Path, path: &str) -> Result<String, String> {
-    let target =
-        authorized_change_path(root, path).ok_or("This path is outside the project folder")?;
+fn disk_raw(paths: &ProjectPaths, path: &str) -> Result<String, String> {
+    let target = paths
+        .authorized(path)
+        .ok_or("This path is outside the project folder")?;
     match fs::symlink_metadata(&target) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error.to_string()),
@@ -529,36 +633,27 @@ struct Blobs<'a> {
     done: &'a dyn Fn(),
 }
 
+/// `working` compares `before` with the folder; without it, `before` is compared with `after`.
 fn compare(
     blobs: &Blobs<'_>,
-    root: &Path,
+    working: Option<&DiskCheck<'_>>,
     before: &Entries,
     after: &Entries,
-    working: bool,
     deadline_reached: impl Fn() -> bool,
-    incomplete: &mut bool,
+    incomplete: &mut Incomplete,
 ) -> String {
-    let patch = compare_files(
-        blobs,
-        root,
-        before,
-        after,
-        working,
-        deadline_reached,
-        incomplete,
-    );
+    let patch = compare_files(blobs, working, before, after, deadline_reached, incomplete);
     (blobs.done)();
     patch
 }
 
 fn compare_files(
     blobs: &Blobs<'_>,
-    root: &Path,
+    working: Option<&DiskCheck<'_>>,
     before: &Entries,
     after: &Entries,
-    working: bool,
     deadline_reached: impl Fn() -> bool,
-    incomplete: &mut bool,
+    incomplete: &mut Incomplete,
 ) -> String {
     let mut patch = String::new();
     let paths = before.keys().chain(after.keys()).collect::<BTreeSet<_>>();
@@ -566,7 +661,7 @@ fn compare_files(
     // checked on disk, no blobs read at once. Whatever this comparison would have looked
     // at is left out and the result says so. (With no file to look at, nothing is missing.)
     if deadline_reached() {
-        *incomplete |= if working {
+        incomplete.limit |= if working.is_some() {
             !paths.is_empty()
         } else {
             paths
@@ -578,11 +673,15 @@ fn compare_files(
     // The files checked by their blob id are read and hashed on several threads at once
     // (one by one, a large repository's check would take long); the loop below
     // takes the answers in the same order as before.
-    let on_disk_answers = if working {
+    let on_disk_answers = if let Some(disk) = working {
         on_disk_all(
-            root,
+            disk,
             before,
-            paths.iter().copied().take(UNCHANGED_CHECK_CAP).collect(),
+            &paths
+                .iter()
+                .copied()
+                .take(UNCHANGED_CHECK_CAP)
+                .collect::<Vec<_>>(),
         )
     } else {
         Vec::new()
@@ -595,10 +694,10 @@ fn compare_files(
                 .enumerate()
                 .any(|(index, path)| match on_disk_answers.get(index) {
                     Some(OnDisk::Unchanged) => false,
-                    Some(OnDisk::CannotShow | OnDisk::Compare) => true,
-                    None => working || before.get(*path) != after.get(*path),
+                    Some(OnDisk::CannotShow | OnDisk::Compare | OnDisk::NotChecked) => true,
+                    None => working.is_some() || before.get(*path) != after.get(*path),
                 });
-        *incomplete |= comparable;
+        incomplete.limit |= comparable;
         return patch;
     }
     // The blobs of the files the loop below will compare (the first FILE_CAP), read in one go.
@@ -608,10 +707,10 @@ fn compare_files(
         if to_compare >= FILE_CAP {
             break;
         }
-        if !working && before.get(*path) == after.get(*path) {
+        if working.is_none() && before.get(*path) == after.get(*path) {
             continue;
         }
-        if working
+        if working.is_some()
             && on_disk_answers
                 .get(index)
                 .is_some_and(|answer| *answer != OnDisk::Compare)
@@ -620,7 +719,7 @@ fn compare_files(
         }
         to_compare += 1;
         wanted.extend(before.get(*path));
-        if !working {
+        if working.is_none() {
             wanted.extend(after.get(*path));
         }
     }
@@ -629,48 +728,52 @@ fn compare_files(
     let mut inspected = 0;
     let mut checked_unchanged = 0;
     for path in paths {
-        if !working && before.get(path) == after.get(path) {
+        if working.is_none() && before.get(path) == after.get(path) {
             continue;
         }
         // Most tracked files didn't change: tell that from the blob id, without Git.
-        if working && checked_unchanged < UNCHANGED_CHECK_CAP {
+        if let Some(disk) = working.filter(|_| checked_unchanged < UNCHANGED_CHECK_CAP) {
             checked_unchanged += 1;
             let answer = on_disk_answers
                 .next()
-                .unwrap_or_else(|| on_disk_checked(root, path, before.get(path)));
+                .unwrap_or_else(|| on_disk_checked(disk, path, before.get(path)));
             match answer {
                 OnDisk::Unchanged => continue,
                 OnDisk::CannotShow => {
-                    *incomplete = true;
+                    incomplete.not_text.insert(path.clone());
+                    continue;
+                }
+                OnDisk::NotChecked => {
+                    incomplete.limit = true;
                     continue;
                 }
                 OnDisk::Compare => {}
             }
         }
         if inspected >= FILE_CAP || deadline_reached() || patch.len() >= GIT_OUTPUT_CAP {
-            *incomplete = true;
+            incomplete.limit = true;
             break;
         }
         inspected += 1;
         let previous = (blobs.read)(before.get(path));
-        let current = if working {
-            disk(root, path)
+        let current = if let Some(disk) = working {
+            disk_text(disk.project, path)
         } else {
             (blobs.read)(after.get(path))
         };
         let (Ok(previous), Ok(current)) = (previous, current) else {
-            *incomplete = true;
+            incomplete.not_text.insert(path.clone());
             continue;
         };
         if previous == current {
             continue;
         }
         let diff = super::super::text_diff::build_diff(&previous, &current);
-        *incomplete |= diff.truncated || diff.added_lines + diff.removed_lines > 4000;
+        incomplete.limit |= diff.truncated || diff.added_lines + diff.removed_lines > 4000;
         let mut file_patch = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n");
         for hunk in diff.hunks {
             if hunk.old_start.is_none() {
-                *incomplete = true;
+                incomplete.limit = true;
                 continue;
             }
             let _ = writeln!(file_patch, "{}", hunk.header);
@@ -680,7 +783,7 @@ fn compare_files(
                     "removed" => '-',
                     "context" => ' ',
                     _ => {
-                        *incomplete = true;
+                        incomplete.limit = true;
                         continue;
                     }
                 };
@@ -688,7 +791,7 @@ fn compare_files(
             }
         }
         if patch.len() + file_patch.len() > GIT_OUTPUT_CAP {
-            *incomplete = true;
+            incomplete.limit = true;
             break;
         }
         patch.push_str(&file_patch);
@@ -696,9 +799,23 @@ fn compare_files(
     patch
 }
 
+/// No bytes of this file reach a reading.
+#[cfg(all(test, windows))]
+pub(super) fn reads_no_bytes(paths: &ProjectPaths, path: &str) -> bool {
+    disk_bytes(paths, path).is_err() && disk_raw(paths, path).is_err()
+}
+
 #[cfg(test)]
-mod deadline_tests {
+pub(super) mod deadline_tests {
     use super::*;
+
+    fn with_time(project: &ProjectPaths) -> DiskCheck<'_> {
+        DiskCheck {
+            project,
+            out_of_time: &|| false,
+            earlier: None,
+        }
+    }
 
     // Known ids from `git hash-object`: an empty file and "hello\n".
     #[cfg(windows)]
@@ -741,15 +858,19 @@ mod deadline_tests {
             };
             before.insert(name, oid);
         }
+        let project = ProjectPaths::new(&root);
         let paths: Vec<&String> = before.keys().collect();
         let one_by_one: Vec<OnDisk> = paths
             .iter()
-            .map(|path| on_disk(&root, path, before.get(*path)))
+            .map(|path| on_disk(&project, path, before.get(*path)))
             .collect();
         assert!(one_by_one.contains(&OnDisk::Unchanged));
         assert!(one_by_one.contains(&OnDisk::Compare));
         assert!(one_by_one.contains(&OnDisk::CannotShow));
-        assert_eq!(on_disk_all(&root, &before, paths), one_by_one);
+        assert_eq!(
+            on_disk_all(&with_time(&project), &before, &paths),
+            one_by_one
+        );
     }
 
     /// Reading many blobs with two Git processes gives exactly what reading each one
@@ -808,25 +929,24 @@ mod deadline_tests {
     fn elapsed_deadline_marks_snapshot_incomplete_before_reading_a_blob() {
         let mut before = Entries::new();
         before.insert("readme.md".into(), "a".repeat(40));
-        let mut incomplete = false;
+        let mut incomplete = Incomplete::default();
         let patch = compare(
             &Blobs {
                 read: &|_| panic!("no blob is read once the deadline passed"),
                 prefetch: &|_| {},
                 done: &|| {},
             },
-            Path::new("unused"),
+            None,
             &before,
             &Entries::new(),
-            false,
             || true,
             &mut incomplete,
         );
-        assert!(incomplete);
+        assert!(incomplete.limit);
         assert!(patch.is_empty());
     }
 
-    fn seen_under(root: &Path) -> Vec<(String, std::thread::ThreadId)> {
+    pub(in super::super) fn seen_under(root: &Path) -> Vec<(String, std::thread::ThreadId)> {
         ON_DISK_SEEN
             .lock()
             .unwrap()
@@ -851,6 +971,8 @@ mod deadline_tests {
         }
         let mut changed = index.clone();
         changed.insert("f00.md".into(), "c".repeat(40));
+        let project = ProjectPaths::new(&root);
+        let disk = with_time(&project);
         let calls = std::cell::Cell::new(0usize);
         let blobs = Blobs {
             read: &|_| panic!("no blob is read once the deadline passed"),
@@ -859,66 +981,113 @@ mod deadline_tests {
         };
 
         // Since review / staged: the deadline passed before the comparison started.
-        let mut incomplete = false;
-        let patch = compare(
-            &blobs,
-            &root,
-            &index,
-            &changed,
-            false,
-            || true,
-            &mut incomplete,
-        );
-        assert!(incomplete && patch.is_empty());
+        let mut incomplete = Incomplete::default();
+        let patch = compare(&blobs, None, &index, &changed, || true, &mut incomplete);
+        assert!(incomplete.limit && patch.is_empty());
         // Nothing differs: nothing is missing.
-        let mut incomplete = false;
-        compare(
-            &blobs,
-            &root,
-            &index,
-            &index,
-            false,
-            || true,
-            &mut incomplete,
-        );
-        assert!(!incomplete);
+        let mut incomplete = Incomplete::default();
+        compare(&blobs, None, &index, &index, || true, &mut incomplete);
+        assert!(!incomplete.limit && incomplete.never_compared().is_empty());
 
         // Working files: no check on disk at all.
-        let mut incomplete = false;
+        let mut incomplete = Incomplete::default();
         let patch = compare(
             &blobs,
-            &root,
+            Some(&disk),
             &index,
             &index,
-            true,
             || true,
             &mut incomplete,
         );
-        assert!(incomplete && patch.is_empty());
+        assert!(incomplete.limit && patch.is_empty());
         assert!(seen_under(&root).is_empty(), "no file was checked on disk");
 
         // The check on disk used up the time: no blob is read at once after it.
         let asked = std::cell::Cell::new(0usize);
-        let mut incomplete = false;
+        let mut incomplete = Incomplete::default();
         let patch = compare(
             &blobs,
-            &root,
+            Some(&disk),
             &index,
             &index,
-            true,
             || {
                 asked.set(asked.get() + 1);
                 asked.get() > 1
             },
             &mut incomplete,
         );
-        assert!(incomplete && patch.is_empty());
+        assert!(incomplete.limit && patch.is_empty());
         assert_eq!(seen_under(&root).len(), index.len());
         assert_eq!(
             calls.get(),
             4,
             "every comparison lets go of the blobs it read"
         );
+    }
+
+    /// The check on disk stops when its own share of the time is over, and what it found
+    /// changed before that is still compared and shown. The rest counts as not checked.
+    #[cfg(windows)]
+    #[test]
+    fn changes_found_before_the_check_ran_out_of_time_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let before = git_blob_id(b"before\n").unwrap();
+        let mut index = Entries::new();
+        for number in 0..40 {
+            let name = format!("f{number:02}.md");
+            std::fs::write(root.join(&name), "after\n").unwrap();
+            index.insert(name, before.clone());
+        }
+        let project = ProjectPaths::new(&root);
+        let blobs = Blobs {
+            read: &|_| Ok("before\n".to_string()),
+            prefetch: &|_| {},
+            done: &|| {},
+        };
+
+        // Few files, checked one after the other: the time is over at the fifth one.
+        let few: Entries = index.clone().into_iter().take(10).collect();
+        let turns = AtomicUsize::new(0);
+        let mut incomplete = Incomplete::default();
+        let patch = compare(
+            &blobs,
+            Some(&DiskCheck {
+                project: &project,
+                out_of_time: &|| turns.fetch_add(1, Ordering::SeqCst) >= 4,
+                earlier: None,
+            }),
+            &few,
+            &few,
+            || false,
+            &mut incomplete,
+        );
+        assert!(
+            incomplete.limit && incomplete.never_compared().is_empty(),
+            "the files not checked are said to be missing, for lack of time alone"
+        );
+        for number in 0..10 {
+            let shown = patch.contains(&format!("+++ b/f{number:02}.md\n"));
+            assert_eq!(shown, number < 4, "file {number}: {patch}");
+        }
+        assert_eq!(seen_under(&root).len(), 4);
+
+        // Many files, on several threads: each one in hand is finished, no other is begun.
+        let paths: Vec<&String> = index.keys().collect();
+        let answers = on_disk_all(
+            &DiskCheck {
+                project: &project,
+                out_of_time: &|| seen_under(&root).len() >= 10,
+                earlier: None,
+            },
+            &index,
+            &paths,
+        );
+        let checked = seen_under(&root).len() - 4;
+        let compared = answers.iter().filter(|a| **a == OnDisk::Compare).count();
+        let left = answers.iter().filter(|a| **a == OnDisk::NotChecked).count();
+        assert_eq!((compared, compared + left), (checked, index.len()));
+        assert!(left > 0);
     }
 
     /// A file over the worker limit is checked on the calling thread, after the
@@ -939,7 +1108,8 @@ mod deadline_tests {
         std::fs::write(root.join("f15.txt"), &large).unwrap();
         before.insert("f15.txt".into(), git_blob_id(&large).unwrap());
         let paths: Vec<&String> = before.keys().collect();
-        let answers = on_disk_all(&root, &before, paths.clone());
+        let project = ProjectPaths::new(&root);
+        let answers = on_disk_all(&with_time(&project), &before, &paths);
         assert!(answers.iter().all(|answer| *answer == OnDisk::Unchanged));
         let here = std::thread::current().id();
         let seen = seen_under(&root);

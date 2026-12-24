@@ -576,13 +576,10 @@ pub fn protected_file_reveal_message(facts: &hangar_api::FileRevealNativeFacts) 
 
 pub fn confirm_session_content_reveal(
     facts: &hangar_api::LocalPathAuthorizationFacts,
-    content_blake3: &str,
     reveal: bool,
     max_bytes: Option<u64>,
     load_full: bool,
 ) -> Result<bool, String> {
-    // The content hash stays bound by the caller; the person reads what will be shown.
-    let _ = content_blake3;
     windows_yes_no(
         "Code Hangar: show this AI conversation?",
         &session_content_reveal_message(facts, reveal, max_bytes, load_full),

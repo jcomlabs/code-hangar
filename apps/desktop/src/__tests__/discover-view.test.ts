@@ -344,6 +344,36 @@ describe("Discover document search hits", () => {
     // No "nothing found" while code is still being read.
     expect(reading).not.toContain("contain these words");
 
+    // Cut short with room left in the list: files were left unread, and the page says so
+    // instead of saying that no code file has the words.
+    const codeResults = (props: { codeSearchTruncated: boolean; documentScope?: "current"; documentLimit?: number; found?: number }) => {
+      const { found = 0, ...rest } = props;
+      return renderToStaticMarkup(createElement(DiscoverSearchView, {
+        ...base,
+        ...rest,
+        searchLevel: "code" as const,
+        selectedProjectId: 7,
+        projects: [{ id: 7, name: "Rocket", path: "C:/Rocket", source: "scan", contextCount: 0, pinned: false, scanState: "scanned" as const }],
+        documentSearchRan: true,
+        documentHits: Array.from({ length: found }, (_, index) => (
+          { nodeId: index, projectId: 7, title: "main.rs", path: `src/${index}/main.rs`, snippet: "Line 2: launch();", kind: "code" as const }
+        ))
+      }));
+    };
+    const notRead = "Code Hangar didn&#x27;t get to every code file.";
+    const cutShort = codeResults({ codeSearchTruncated: true });
+    expect(cutShort).toContain(`${notRead} Search one project, or add a folder under More filters.`);
+    expect(cutShort).toContain("Nothing found in the files that were read.");
+    expect(cutShort).not.toContain("contain these words");
+    expect(cutShort).not.toContain("code files were searched");
+    expect(codeResults({ codeSearchTruncated: true, found: 2 })).toContain(notRead);
+    expect(codeResults({ codeSearchTruncated: true, documentScope: "current" })).toContain(`${notRead} Add a folder under More filters.`);
+    // A full list says it shows the first ones; a search that read everything says neither.
+    expect(codeResults({ codeSearchTruncated: true, found: 2, documentLimit: 2 })).not.toContain(notRead);
+    const complete = codeResults({ codeSearchTruncated: false });
+    expect(complete).not.toContain(notRead);
+    expect(complete).toContain("No project docs or code files contain these words.");
+
     const everything = renderToStaticMarkup(createElement(DiscoverSearchView, {
       ...base,
       searchLevel: "everything" as const,

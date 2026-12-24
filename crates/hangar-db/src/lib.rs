@@ -34,7 +34,8 @@ use hangar_protect::{
 use rusqlite::OpenFlags;
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, OptionalExtension};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -87,6 +88,12 @@ const DOCUMENT_SEARCH_MAX_QUERY_CHARS: usize = 256;
 const DOCUMENT_SEARCH_MAX_QUERY_TERMS: usize = 16;
 const DUPLICATE_MIN_SIZE_BYTES: u64 = 1024;
 const DUPLICATE_PARTIAL_HASH_BYTES: usize = 64 * 1024;
+/// The duplicate search takes this many repeating sizes, from the largest, and opens at
+/// most this many files.
+const DUPLICATE_MAX_SIZES: usize = 250;
+const DUPLICATE_MAX_FILES: usize = 10_000;
+/// A file type with this many files or fewer is looked up by name, not by size.
+const DUPLICATE_RARE_TYPE_FILES: usize = 50_000;
 const FULL_HASH_CHUNK_BYTES: usize = 1024 * 1024;
 /// Max bind variables to put in one `IN (...)` list, well under the bundled SQLCipher
 /// SQLITE_MAX_VARIABLE_NUMBER (32766). Chunk unbounded id/size lists by this.
@@ -153,6 +160,200 @@ pub struct StoredCodeAnnotation {
     pub snippet: String,
 }
 
+/// One source of a What changed reading, ready to save (see [`Db::store_review_evidence_all`]).
+pub struct ReviewEvidence<'a> {
+    pub source_ref: &'a str,
+    pub source_modified_ms: Option<i64>,
+    pub change_set: &'a SessionChangeSet,
+    /// The source has no time of its own, so its time is always "now" (Git): when its newest
+    /// saved copy says the same, that copy is enough.
+    pub always_now: bool,
+}
+
+/// Changes encoded and hashed as they are kept in `change_ledger`.
+struct EncodedEvidence<'a> {
+    source_ref: &'a str,
+    source_kind: String,
+    source_modified_ms: i64,
+    json: String,
+    content_hash: String,
+    always_now: bool,
+}
+
+impl<'a> EncodedEvidence<'a> {
+    fn new(evidence: &ReviewEvidence<'a>) -> DbResult<Self> {
+        let normalized = normalize_ledger_change_set(evidence.change_set);
+        let json = serde_json::to_string(&normalized).map_err(|error| {
+            DbError::FileRead(format!("Could not encode review evidence: {error}"))
+        })?;
+        if json.len() > REVIEW_LEDGER_MAX_JSON_BYTES {
+            return Err(DbError::Message(
+                "These recorded changes are too large to keep in Saved from earlier reviews."
+                    .to_string(),
+            ));
+        }
+        Ok(Self {
+            source_ref: evidence.source_ref,
+            source_kind: normalized.source_kind,
+            source_modified_ms: evidence.source_modified_ms.unwrap_or(-1),
+            content_hash: blake3::hash(json.as_bytes()).to_hex().to_string(),
+            json,
+            always_now: evidence.always_now,
+        })
+    }
+
+    /// The saved copy that already says this, when there is one.
+    fn saved_already(&self, conn: &Connection, project_id: i64) -> DbResult<Option<i64>> {
+        if self.always_now {
+            return Ok(conn
+                .query_row(
+                    NEWEST_CHANGE_EVIDENCE_SQL,
+                    params![project_id, self.source_ref],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<bool>>(2)?.unwrap_or(false),
+                        ))
+                    },
+                )
+                .optional()?
+                // An old copy is saved again with today's date: it would otherwise be removed
+                // for its age while the project still looks like that.
+                .filter(|(_, content_hash, recent)| *recent && *content_hash == self.content_hash)
+                .map(|(id, _, _)| id));
+        }
+        Ok(conn
+            .query_row(
+                SAVED_CHANGE_EVIDENCE_SQL,
+                params![
+                    project_id,
+                    self.source_ref,
+                    self.source_modified_ms,
+                    self.content_hash
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+}
+
+/// What an edit made in Code Hangar adds to its saved copy.
+#[derive(Default)]
+struct EvidenceOrigin<'a> {
+    node_id: Option<i64>,
+    origin: Option<&'a str>,
+    session_id: Option<&'a str>,
+    before_hash: Option<&'a str>,
+    after_hash: Option<&'a str>,
+}
+
+/// Add one copy to a project's saved reviews, linked to the newest one. `conn` must hold the
+/// write lock already (an immediate transaction): two saves that both read the newest hash
+/// before either writes would link to the same row, and every saved review of the project
+/// would be refused from then on.
+fn insert_change_evidence(
+    conn: &Connection,
+    project_id: i64,
+    evidence: &EncodedEvidence<'_>,
+    from: &EvidenceOrigin<'_>,
+) -> DbResult<i64> {
+    let previous_entry_hash = conn
+        .query_row(
+            "SELECT entry_hash FROM change_ledger
+             WHERE project_id = ?1 ORDER BY id DESC LIMIT 1",
+            [project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let observed_at = now();
+    let entry_hash = change_ledger_entry_hash(
+        project_id,
+        evidence.source_ref,
+        evidence.source_modified_ms,
+        &observed_at,
+        &evidence.content_hash,
+        previous_entry_hash.as_deref(),
+    );
+    conn.execute(
+        "INSERT INTO change_ledger(
+            project_id, node_id, source_kind, source_ref, source_modified_ms,
+            observed_at, origin, session_id, before_hash, after_hash, content_hash,
+            previous_entry_hash, entry_hash, encoded_bytes, change_set_json
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            project_id,
+            from.node_id,
+            evidence.source_kind,
+            evidence.source_ref,
+            evidence.source_modified_ms,
+            observed_at,
+            from.origin,
+            from.session_id,
+            from.before_hash,
+            from.after_hash,
+            evidence.content_hash,
+            previous_entry_hash,
+            entry_hash,
+            i64::try_from(evidence.json.len()).unwrap_or(i64::MAX),
+            evidence.json
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Every change a saved copy holds, and how many times. `None` when one can't be compared.
+///
+/// A change is its file and all that was recorded of the edit, except how the file looked when
+/// the copy was saved: that is asked again at every reading and isn't part of the edit.
+fn recorded_changes(change_set: &mut SessionChangeSet) -> Option<HashMap<blake3::Hash, usize>> {
+    let mut changes = HashMap::new();
+    for file in &mut change_set.files {
+        let about = (&file.path, file.had_other_names);
+        if file.edits.is_empty() {
+            let listed = serde_json::to_vec(&(about, file.added_lines, file.removed_lines)).ok()?;
+            *changes.entry(blake3::hash(&listed)).or_default() += 1;
+        }
+        for edit in &mut file.edits {
+            let seen = edit.reality.take();
+            let recorded = serde_json::to_vec(&(about, &edit)).ok();
+            edit.reality = seen;
+            *changes.entry(blake3::hash(&recorded?)).or_default() += 1;
+        }
+    }
+    Some(changes)
+}
+
+/// Keep a project's saved reviews within their three limits (entries, age, size), the
+/// oldest leaving first.
+fn trim_change_ledger(conn: &Connection, project_id: i64) -> DbResult<()> {
+    conn.execute(
+        "DELETE FROM change_ledger
+         WHERE project_id = ?1 AND id NOT IN (
+            SELECT id FROM change_ledger WHERE project_id = ?1
+            ORDER BY id DESC LIMIT ?2
+         )",
+        params![project_id, REVIEW_LEDGER_MAX_ENTRIES_PER_PROJECT],
+    )?;
+    conn.execute(
+        "DELETE FROM change_ledger
+         WHERE project_id = ?1
+           AND datetime(observed_at) < datetime('now', ?2)",
+        params![project_id, format!("-{REVIEW_LEDGER_MAX_AGE_DAYS} days")],
+    )?;
+    conn.execute(
+        "DELETE FROM change_ledger WHERE id IN (
+           SELECT id FROM (
+             SELECT id,
+                    SUM(encoded_bytes) OVER (ORDER BY id DESC) AS retained_bytes
+             FROM change_ledger WHERE project_id = ?1
+           ) WHERE retained_bytes > ?2
+         )",
+        params![project_id, REVIEW_LEDGER_MAX_TOTAL_BYTES_PER_PROJECT],
+    )?;
+    Ok(())
+}
+
 struct StoredLedgerRow {
     id: i64,
     project_id: i64,
@@ -197,12 +398,14 @@ fn run_interruptible_read<T>(
                 interrupt.interrupt();
                 return;
             }
-            sleep(Duration::from_millis(25));
+            thread::park_timeout(Duration::from_millis(25));
         }
     });
 
     let result = f(conn);
     done.store(true, Ordering::Relaxed);
+    // Woken, so a short read doesn't wait for the watcher's next look.
+    watcher.thread().unpark();
     let _ = watcher.join();
 
     match result {
@@ -256,10 +459,12 @@ pub struct Db {
     conn: Arc<Mutex<Connection>>,
     path: Option<Arc<PathBuf>>,
     cipher_key: Option<Arc<String>>,
+    // What this list's own connections open with (see `derived_connection_key`). Another file,
+    // such as a saved Recovery copy, has its own salt and opens only with `cipher_key`.
+    connection_key: Option<Arc<String>>,
     // Free-list of already-configured SQLCipher read connections, reused across with_read_conn
-    // calls. Opening a fresh encrypted connection runs the SQLCipher key derivation (KDF), which
-    // dominates the cost of a small read; pooling pays that once per connection instead of on every
-    // read. Empty/unused for in-memory DBs (those read through the single persistent connection).
+    // calls: a fresh one has to read the schema again before its first question.
+    // Empty/unused for in-memory DBs (those read through the single persistent connection).
     read_pool: Arc<Mutex<Vec<Connection>>>,
 }
 
@@ -316,9 +521,42 @@ macro_rules! nav_lasting_scan_error {
     };
 }
 
+/// The rows the Overview counts one by one: folders (and rows without a node), sensitive
+/// and protected ones. The WHERE of the partial index `idx_nav_marked_row`, used the same way.
+macro_rules! nav_marked_row {
+    () => {
+        "(item_kind = 'directory' OR node_id IS NULL OR is_sensitive = 1 OR protected_level IS NOT NULL)"
+    };
+}
+
+/// The files without size and date details, gone from the disk, or part of an example
+/// project: the WHERE of the partial index `idx_node_untracked_file`, used the same way.
+macro_rules! untracked_file {
+    () => {
+        "(kind = 'file' AND (present <> 1 OR mtime IS NULL OR size_apparent IS NULL OR path IS NULL OR path LIKE 'fixture://%'))"
+    };
+}
+
+/// Indexes that only make reading faster, built by [`Db::run_startup_maintenance`]: it has a
+/// connection of its own and may fail, so with a full disk or a damaged page the list still
+/// opens, slower, and they are tried again at the next start.
+const FASTER_READING_INDEXES: [&str; 3] = [
+    // The files by size, for the duplicate search.
+    "CREATE INDEX IF NOT EXISTS idx_node_size ON node(size_apparent)",
+    concat!(
+        "CREATE INDEX IF NOT EXISTS idx_node_untracked_file ON node(kind) WHERE ",
+        untracked_file!()
+    ),
+    // With every column the Overview reads, so counting never opens a row.
+    concat!(
+        "CREATE INDEX IF NOT EXISTS idx_nav_marked_row ON nav_item(project_id, item_kind, node_id, is_sensitive, protected_level) WHERE ",
+        nav_marked_row!()
+    ),
+];
+
 /// Partial indexes over `nav_item`. Each holds only the rows its WHERE
 /// names, so a query with that same WHERE reads those rows instead of all of
-/// them: the three above, plus the rows still missing a size or a quick-open key,
+/// them: the four above, plus the rows still missing a size or a quick-open key,
 /// which the startup pass looks for on every launch (there are normally none).
 const NAV_CANDIDATE_INDEXES: [&str; 5] = [
     "CREATE INDEX IF NOT EXISTS idx_nav_missing_aggregate ON nav_item(project_id) WHERE aggregate_apparent_bytes IS NULL OR aggregate_physical_bytes IS NULL",
@@ -370,6 +608,31 @@ const PROJECTS_LIST_SQL: &str = concat!(
      ORDER BY pinned DESC, p.name COLLATE NOCASE"
 );
 
+/// The most matching rows quick open ranks for one answer.
+const QUICK_OPEN_MAX_ROWS: usize = 5000;
+
+/// Whether an indexed document lost its text (checked at every start). Asks the table
+/// SQLite keeps `document_fts`'s own columns in (`c0` is `node_id`, `c1` is `project_id`):
+/// asking `document_fts` gives the same answer but reads its search index for each document.
+const DOCUMENT_TEXT_LOST_SQL: &str = "SELECT EXISTS(
+       SELECT 1
+       FROM document_index di
+       LEFT JOIN document_fts_content stored
+         ON stored.id = di.fts_rowid
+        AND stored.c1 = di.project_id
+        AND stored.c0 = di.node_id
+       WHERE di.fts_rowid IS NULL OR stored.id IS NULL
+     )";
+
+/// The files with size and date details: all of them less the few without, because
+/// asking each file reads every one.
+const TRACKED_FILES_SQL: &str = concat!(
+    "SELECT (SELECT COUNT(*) FROM node WHERE kind = 'file')
+          - (SELECT COUNT(*) FROM node WHERE ",
+    untracked_file!(),
+    ")"
+);
+
 /// Run one startup step; with `CODEHANGAR_TIMING` set, say how long it took on
 /// stderr (the step's name and a duration, never a path or a value).
 fn timed_step<T>(name: &str, step: impl FnOnce() -> DbResult<T>) -> DbResult<T> {
@@ -404,26 +667,44 @@ const MISSING_SEARCH_FOLDS_SQL: &str = "SELECT id, display_name, path FROM nav_i
      ORDER BY id DESC
      LIMIT ?1";
 
-/// The Overview's row counts, in one pass over `nav_item` of the projects it
-/// shows (`?1` = 1 includes the demo projects). NOT INDEXED: a plain pass in
-/// table order is far cheaper than a project index plus a lookup per row.
-const DASHBOARD_ITEM_COUNTS_SQL: &str = "WITH visible(id) AS (
+/// The Overview's row counts of the projects it shows (`?1` = 1 includes the demo
+/// projects). Each comes from an index: a pass over every row takes seconds on a large
+/// catalogue. The files that aren't in the text index are all rows less the folders and
+/// less the documents that are in it.
+const DASHBOARD_ITEM_COUNTS_SQL: &str = concat!(
+    "WITH visible(id) AS MATERIALIZED (
         SELECT p.id FROM node p
         WHERE p.kind = 'project'
           AND (?1 = 1 OR COALESCE(json_extract(p.attributes, '$.source'), 'fixture') <> 'fixture')
           AND NOT EXISTS (SELECT 1 FROM scan_root sr_adhoc WHERE sr_adhoc.path = p.path AND sr_adhoc.adhoc = 1)
+     ),
+     marked AS (
+        SELECT COALESCE(SUM(item_kind = 'directory' OR node_id IS NULL), 0) AS folders,
+               COALESCE(SUM(is_sensitive = 1), 0) AS sensitive,
+               COALESCE(SUM(protected_level IS NOT NULL), 0) AS protected
+        FROM visible CROSS JOIN nav_item ON project_id = visible.id
+        WHERE ",
+    nav_marked_row!(),
+    "
+     ),
+     per_project AS (
+        SELECT (SELECT COUNT(*) FROM nav_item WHERE project_id = visible.id) AS total,
+               (SELECT COUNT(*) FROM nav_item WHERE project_id = visible.id AND is_context = 1) AS context,
+               (SELECT COUNT(*) FROM document_index di
+                 CROSS JOIN nav_item ni ON ni.node_id = di.node_id AND ni.project_id = di.project_id
+                 WHERE di.project_id = visible.id AND ni.item_kind <> 'directory') AS documents,
+               (SELECT COUNT(*) FROM nav_item WHERE project_id = visible.id AND ",
+    nav_partial_row!(),
+    "
+                  AND (fully_scanned = 0 OR scan_error IS NOT NULL)) AS partial
+        FROM visible
      )
-     SELECT COUNT(*),
-            COALESCE(SUM(ni.is_context = 1), 0),
-            COALESCE(SUM(ni.node_id IS NOT NULL AND ni.item_kind <> 'directory' AND NOT EXISTS (
-                SELECT 1 FROM document_index di
-                WHERE di.project_id = ni.project_id AND di.node_id = ni.node_id
-            )), 0),
-            COALESCE(SUM(ni.fully_scanned = 0 OR ni.scan_error IS NOT NULL), 0),
-            COALESCE(SUM(ni.is_sensitive = 1), 0),
-            COALESCE(SUM(ni.protected_level IS NOT NULL), 0)
-     FROM nav_item ni NOT INDEXED
-     WHERE ni.project_id IN (SELECT id FROM visible)";
+     SELECT COALESCE(SUM(total), 0), COALESCE(SUM(context), 0),
+            COALESCE(SUM(total - documents), 0) - (SELECT folders FROM marked),
+            COALESCE(SUM(partial), 0),
+            (SELECT sensitive FROM marked), (SELECT protected FROM marked)
+     FROM per_project"
+);
 
 #[cfg(test)]
 thread_local! {
@@ -435,6 +716,12 @@ thread_local! {
 const SAVED_CHANGE_EVIDENCE_SQL: &str = "SELECT id FROM change_ledger
      WHERE project_id = ?1 AND source_ref = ?2
        AND source_modified_ms = ?3 AND content_hash = ?4
+     ORDER BY id DESC LIMIT 1";
+
+/// The newest saved copy of one source, and what it says.
+const NEWEST_CHANGE_EVIDENCE_SQL: &str = "SELECT id, content_hash,
+            datetime(observed_at) >= datetime('now', '-30 days') FROM change_ledger
+     WHERE project_id = ?1 AND source_ref = ?2
      ORDER BY id DESC LIMIT 1";
 
 /// The order in which a project's unread items are named (`$item` is the row's
@@ -865,6 +1152,8 @@ pub struct OrphanAssetSearchOptions<'a> {
     pub include_partial: bool,
     pub include_fixture_projects: bool,
     pub limit: usize,
+    /// The largest files instead of the first ones by path.
+    pub largest_first: bool,
 }
 
 pub struct LostProjectSearchOptions<'a> {
@@ -887,6 +1176,37 @@ struct LostProjectLoadOptions<'a> {
     include_partial: bool,
     include_fixture_projects: bool,
     limit: usize,
+}
+
+/// The key SQLCipher worked out for this already-open connection, in the form its own
+/// ATTACH uses (`x'key, second key and salt'`). Working it out from `cipher_key` is slow on
+/// purpose, about a tenth of a second, and every write opens a connection. It fits only this
+/// file, which can't be replaced while `Db::conn` holds it open. `None` when SQLCipher gives
+/// back something else; the caller then goes on with `cipher_key`.
+fn derived_connection_key(conn: &Connection) -> Option<String> {
+    extern "C" {
+        fn sqlcipherCodecGetKey(
+            db: *mut rusqlite::ffi::sqlite3,
+            n_db: std::ffi::c_int,
+            key: *mut *mut std::ffi::c_void,
+            size: *mut std::ffi::c_int,
+        );
+        fn sqlcipher_free(ptr: *mut std::ffi::c_void, size: u64);
+    }
+    let mut key = std::ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: `conn` is open for the whole call. SQLCipher hands over its own fresh copy of
+    // `size` bytes, or null; the copy is read once and given back to be wiped and freed.
+    let spec = unsafe {
+        sqlcipherCodecGetKey(conn.handle(), 0, &mut key, &mut size);
+        if key.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(key.cast::<u8>(), size as usize).to_vec();
+        sqlcipher_free(key, size as u64);
+        String::from_utf8(bytes).ok()?
+    };
+    spec.starts_with("x'").then_some(spec)
 }
 
 /// Initialize the OpenSSL that SQLCipher encrypts with, telling it not to tear
@@ -966,9 +1286,11 @@ impl Db {
             checkpoint_stale_wal(&conn);
             Ok(())
         })?;
+        let connection_key = derived_connection_key(&conn).unwrap_or_else(|| cipher_key.clone());
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(Arc::new(path)),
+            connection_key: Some(Arc::new(connection_key)),
             cipher_key: Some(Arc::new(cipher_key)),
             read_pool: Arc::new(Mutex::new(Vec::new())),
         };
@@ -1005,9 +1327,11 @@ impl Db {
         )?;
         configure_file_connection(&conn, &cipher_key)?;
         validate_existing_connector_schema(&conn)?;
+        let connection_key = derived_connection_key(&conn).unwrap_or_else(|| cipher_key.clone());
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(Arc::new(path)),
+            connection_key: Some(Arc::new(connection_key)),
             cipher_key: Some(Arc::new(cipher_key)),
             read_pool: Arc::new(Mutex::new(Vec::new())),
         })
@@ -1021,6 +1345,7 @@ impl Db {
             conn: Arc::new(Mutex::new(conn)),
             path: None,
             cipher_key: None,
+            connection_key: None,
             read_pool: Arc::new(Mutex::new(Vec::new())),
         };
         db.init()?;
@@ -1036,7 +1361,7 @@ impl Db {
 
     fn with_read_conn<T>(&self, mut f: impl FnMut(&Connection) -> DbResult<T>) -> DbResult<T> {
         if let Some(path) = &self.path {
-            let cipher_key = self.cipher_key.as_deref().ok_or_else(|| {
+            let cipher_key = self.connection_key.as_deref().ok_or_else(|| {
                 DbError::FileRead("File-backed database is missing its SQLCipher key.".to_string())
             })?;
             // Reuse a pooled, already-keyed read connection when one is free; otherwise open + key a
@@ -1082,7 +1407,7 @@ impl Db {
     fn with_writer<T>(&self, mut f: impl FnMut(&mut Connection) -> DbResult<T>) -> DbResult<T> {
         retry_busy(|| {
             if let Some(path) = &self.path {
-                let cipher_key = self.cipher_key.as_deref().ok_or_else(|| {
+                let cipher_key = self.connection_key.as_deref().ok_or_else(|| {
                     DbError::FileRead(
                         "File-backed database is missing its SQLCipher key.".to_string(),
                     )
@@ -1107,7 +1432,7 @@ impl Db {
         f: impl FnOnce(&mut Connection) -> DbResult<T>,
     ) -> DbResult<T> {
         if let Some(path) = &self.path {
-            let cipher_key = self.cipher_key.as_deref().ok_or_else(|| {
+            let cipher_key = self.connection_key.as_deref().ok_or_else(|| {
                 DbError::FileRead("File-backed database is missing its SQLCipher key.".to_string())
             })?;
             let mut conn = Connection::open(path.as_ref())?;
@@ -1126,7 +1451,7 @@ impl Db {
         f: impl FnOnce(&mut Connection) -> DbResult<T>,
     ) -> DbResult<T> {
         let path = self.path.as_ref().expect("file-backed test database");
-        let cipher_key = self.cipher_key.as_deref().expect("test database key");
+        let cipher_key = self.connection_key.as_deref().expect("test database key");
         let mut conn = Connection::open(path.as_ref())?;
         configure_file_connection(&conn, cipher_key)?;
         f(&mut conn)
@@ -1138,7 +1463,7 @@ impl Db {
                 "Streaming scan writer requires a file-backed database.".to_string(),
             ));
         };
-        let cipher_key = self.cipher_key.as_deref().ok_or_else(|| {
+        let cipher_key = self.connection_key.as_deref().ok_or_else(|| {
             DbError::FileRead("File-backed database is missing its SQLCipher key.".to_string())
         })?;
         let conn = Connection::open(path.as_ref())?;
@@ -1269,7 +1594,15 @@ impl Db {
                 backfill_missing_markdown_edges(conn)
             })?;
             timed_step("refresh_search_folds", || refresh_search_folds(conn))?;
-            Ok(())
+            timed_step("relink_links_that_leave_their_project", || {
+                relink_links_that_leave_their_project_once(conn)
+            })?;
+            timed_step("faster_reading_indexes", || {
+                for index in FASTER_READING_INDEXES {
+                    conn.execute(index, [])?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -3035,6 +3368,74 @@ impl Db {
         )
     }
 
+    /// Save every source of one reading with one writer, because each writer is a new encrypted
+    /// connection. One answer per source, in order: a source that can't be saved never stops
+    /// the others.
+    pub fn store_review_evidence_all(
+        &self,
+        project_id: i64,
+        sources: &[ReviewEvidence<'_>],
+    ) -> Vec<DbResult<i64>> {
+        let encoded = sources.iter().map(EncodedEvidence::new).collect::<Vec<_>>();
+        let mut saved = vec![None; encoded.len()];
+        // Almost everything is saved already at most openings: that needs no writer.
+        let _ = self.with_read_conn(|conn| {
+            #[cfg(test)]
+            if FAIL_EVIDENCE_READ.with(std::cell::Cell::get) {
+                return Err(DbError::Message("test: the read connection failed".into()));
+            }
+            for (saved, evidence) in saved.iter_mut().zip(&encoded) {
+                if let Ok(evidence) = evidence {
+                    *saved = evidence.saved_already(conn, project_id)?;
+                }
+            }
+            Ok(())
+        });
+        let missing = encoded
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| saved[*index].is_none())
+            .filter_map(|(index, evidence)| Some((index, evidence.as_ref().ok()?)))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            let together = self.with_writer(|conn| {
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let mut ids = Vec::with_capacity(missing.len());
+                for (index, evidence) in &missing {
+                    let id = match evidence.saved_already(&tx, project_id)? {
+                        Some(id) => id,
+                        None => insert_change_evidence(
+                            &tx,
+                            project_id,
+                            evidence,
+                            &EvidenceOrigin::default(),
+                        )?,
+                    };
+                    ids.push((*index, id));
+                }
+                trim_change_ledger(&tx, project_id)?;
+                tx.commit()?;
+                Ok(ids)
+            });
+            // One transaction loses all of them when one fails: the ones still missing
+            // are then saved one by one below, so only the failing one is lost.
+            for (index, id) in together.unwrap_or_default() {
+                saved[index] = Some(id);
+            }
+        }
+        encoded
+            .into_iter()
+            .zip(saved)
+            .map(|(evidence, saved)| match saved {
+                Some(id) => Ok(id),
+                None => {
+                    self.store_encoded_evidence(project_id, &evidence?, &EvidenceOrigin::default())
+                }
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn store_change_evidence(
         &self,
@@ -3048,118 +3449,62 @@ impl Db {
         after_hash: Option<&str>,
         change_set: &SessionChangeSet,
     ) -> DbResult<i64> {
-        let normalized = normalize_ledger_change_set(change_set);
-        let encoded = serde_json::to_string(&normalized).map_err(|error| {
-            DbError::FileRead(format!("Could not encode review evidence: {error}"))
+        let evidence = EncodedEvidence::new(&ReviewEvidence {
+            source_ref,
+            source_modified_ms,
+            change_set,
+            always_now: false,
         })?;
-        if encoded.len() > REVIEW_LEDGER_MAX_JSON_BYTES {
-            return Err(DbError::Message(
-                "These recorded changes are too large to keep in Saved from earlier reviews."
-                    .to_string(),
-            ));
-        }
-        let observed_at = now();
-        let source_modified_ms = source_modified_ms.unwrap_or(-1);
-        let content_hash = blake3::hash(encoded.as_bytes()).to_hex().to_string();
-        let encoded_bytes = i64::try_from(encoded.len()).unwrap_or(i64::MAX);
-        let saved_already = |conn: &Connection| -> DbResult<Option<i64>> {
-            Ok(conn
-                .query_row(
-                    SAVED_CHANGE_EVIDENCE_SQL,
-                    params![project_id, source_ref, source_modified_ms, content_hash],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        };
-        // What changed reads up to 30 conversations at every open and almost all
-        // are saved already: answer those from a pooled read connection instead
-        // of opening a writer (a new encrypted connection each). The writer
-        // below asks again before it writes, so a read connection that fails
-        // (busy for too long, a pooled connection gone bad) falls through to it and
-        // the evidence is still saved.
+        // Evidence saved already is answered from a pooled read connection instead of
+        // opening a writer (a new encrypted connection). The writer below asks again
+        // before it writes, so a read connection that fails (busy for too long, a pooled
+        // connection gone bad) falls through to it and the evidence is still saved.
         let read = self.with_read_conn(|conn| {
             #[cfg(test)]
             if FAIL_EVIDENCE_READ.with(std::cell::Cell::get) {
                 return Err(DbError::Message("test: the read connection failed".into()));
             }
-            saved_already(conn)
+            evidence.saved_already(conn, project_id)
         });
         if let Ok(Some(id)) = read {
             return Ok(id);
         }
+        self.store_encoded_evidence(
+            project_id,
+            &evidence,
+            &EvidenceOrigin {
+                node_id,
+                origin,
+                session_id,
+                before_hash,
+                after_hash,
+            },
+        )
+    }
+
+    fn store_encoded_evidence(
+        &self,
+        project_id: i64,
+        evidence: &EncodedEvidence<'_>,
+        from: &EvidenceOrigin<'_>,
+    ) -> DbResult<i64> {
         self.with_writer(|conn| {
-            if let Some(id) = saved_already(conn)? {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(id) = evidence.saved_already(&tx, project_id)? {
                 return Ok(id);
             }
-            let previous_entry_hash = conn
-                .query_row(
-                    "SELECT entry_hash FROM change_ledger
-                     WHERE project_id = ?1 ORDER BY id DESC LIMIT 1",
-                    [project_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            let entry_hash = change_ledger_entry_hash(
-                project_id,
-                source_ref,
-                source_modified_ms,
-                &observed_at,
-                &content_hash,
-                previous_entry_hash.as_deref(),
-            );
-            conn.execute(
-                "INSERT INTO change_ledger(
-                    project_id, node_id, source_kind, source_ref, source_modified_ms,
-                    observed_at, origin, session_id, before_hash, after_hash, content_hash,
-                    previous_entry_hash, entry_hash, encoded_bytes, change_set_json
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                params![
-                    project_id,
-                    node_id,
-                    normalized.source_kind,
-                    source_ref,
-                    source_modified_ms,
-                    observed_at,
-                    origin,
-                    session_id,
-                    before_hash,
-                    after_hash,
-                    content_hash,
-                    previous_entry_hash,
-                    entry_hash,
-                    encoded_bytes,
-                    encoded
-                ],
-            )?;
-            let id = conn.last_insert_rowid();
-            conn.execute(
-                "DELETE FROM change_ledger
-                 WHERE project_id = ?1 AND id NOT IN (
-                    SELECT id FROM change_ledger WHERE project_id = ?1
-                    ORDER BY id DESC LIMIT ?2
-                 )",
-                params![project_id, REVIEW_LEDGER_MAX_ENTRIES_PER_PROJECT],
-            )?;
-            conn.execute(
-                "DELETE FROM change_ledger
-                 WHERE project_id = ?1
-                   AND datetime(observed_at) < datetime('now', ?2)",
-                params![project_id, format!("-{REVIEW_LEDGER_MAX_AGE_DAYS} days")],
-            )?;
-            conn.execute(
-                "DELETE FROM change_ledger WHERE id IN (
-                   SELECT id FROM (
-                     SELECT id,
-                            SUM(encoded_bytes) OVER (ORDER BY id DESC) AS retained_bytes
-                     FROM change_ledger WHERE project_id = ?1
-                   ) WHERE retained_bytes > ?2
-                 )",
-                params![project_id, REVIEW_LEDGER_MAX_TOTAL_BYTES_PER_PROJECT],
-            )?;
+            let id = insert_change_evidence(&tx, project_id, evidence, from)?;
+            trim_change_ledger(&tx, project_id)?;
+            tx.commit()?;
             Ok(id)
         })
     }
 
+    /// A project's saved reviews, newest first, once every one of them passed its safety check.
+    ///
+    /// A conversation is saved again whole each time it has grown, so an older copy usually says
+    /// nothing its newer copies don't. Such a copy is left out here (it stays saved): shown or
+    /// added up with the newer ones, the same change would count once per copy.
     pub fn project_review_ledger(
         &self,
         project_id: i64,
@@ -3233,36 +3578,70 @@ impl Db {
                     .cmp(&left.source_modified_ms)
                     .then_with(|| right.id.cmp(&left.id))
             });
-            raw.truncate(limit.clamp(1, 500));
-            raw.into_iter()
-                .map(|row| {
-                    let change_set =
-                        serde_json::from_str(&row.change_set_json).map_err(|error| {
-                            DbError::Message(format!(
-                                "Saved review #{} can't be read ({error}).",
-                                row.id
-                            ))
-                        })?;
-                    Ok(ReviewLedgerEntry {
-                        id: row.id,
-                        project_id: row.project_id,
-                        node_id: row.node_id,
-                        source_kind: row.source_kind,
-                        source_ref: row.source_ref,
-                        source_modified_ms: (row.source_modified_ms >= 0)
-                            .then_some(row.source_modified_ms),
-                        observed_at: row.observed_at,
-                        origin: row.origin,
-                        session_id: row.session_id,
-                        before_hash: row.before_hash,
-                        after_hash: row.after_hash,
-                        previous_entry_hash: row.previous_entry_hash,
-                        entry_hash: row.entry_hash,
-                        encoded_bytes: row.encoded_bytes.max(0) as u64,
-                        change_set,
-                    })
-                })
-                .collect()
+            let mut copies = HashMap::<String, usize>::new();
+            for row in &raw {
+                *copies.entry(row.source_ref.clone()).or_default() += 1;
+            }
+            let mut newer = HashMap::<String, HashMap<blake3::Hash, usize>>::new();
+            let mut entries = Vec::new();
+            for row in raw {
+                if entries.len() == limit.clamp(1, 500) {
+                    break;
+                }
+                let mut change_set: SessionChangeSet = serde_json::from_str(&row.change_set_json)
+                    .map_err(|error| {
+                        DbError::Message(format!(
+                            "Saved review #{} can't be read ({error}).",
+                            row.id
+                        ))
+                    })?;
+                if copies.get(&row.source_ref).is_some_and(|copies| *copies > 1) {
+                    if let Some(changes) = recorded_changes(&mut change_set) {
+                        let first = !newer.contains_key(&row.source_ref);
+                        let shown = newer.entry(row.source_ref.clone()).or_default();
+                        let nothing_more = changes
+                            .iter()
+                            .all(|(change, times)| shown.get(change).is_some_and(|n| n >= times));
+                        if nothing_more && !first {
+                            continue;
+                        }
+                        for (change, times) in changes {
+                            let known = shown.entry(change).or_default();
+                            *known = times.max(*known);
+                        }
+                    }
+                }
+                entries.push(ReviewLedgerEntry {
+                    id: row.id,
+                    project_id: row.project_id,
+                    node_id: row.node_id,
+                    source_kind: row.source_kind,
+                    source_ref: row.source_ref,
+                    source_modified_ms: (row.source_modified_ms >= 0)
+                        .then_some(row.source_modified_ms),
+                    observed_at: row.observed_at,
+                    origin: row.origin,
+                    session_id: row.session_id,
+                    before_hash: row.before_hash,
+                    after_hash: row.after_hash,
+                    previous_entry_hash: row.previous_entry_hash,
+                    entry_hash: row.entry_hash,
+                    encoded_bytes: row.encoded_bytes.max(0) as u64,
+                    change_set,
+                });
+            }
+            Ok(entries)
+        })
+    }
+
+    /// How many files and folders a project's list holds.
+    pub fn project_item_count(&self, project_id: i64) -> DbResult<i64> {
+        self.with_read_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM nav_item WHERE project_id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )?)
         })
     }
 
@@ -3503,7 +3882,7 @@ impl Db {
                 if let Some(node_id) = root_node_id {
                     let (file_count, total_bytes): (i64, i64) = conn.query_row(
                         "SELECT COUNT(*), COALESCE(SUM(COALESCE(n.size_apparent, 0)), 0)
-                         FROM nav_item ni
+                         FROM nav_item ni INDEXED BY idx_nav_context
                          JOIN node n ON n.id = ni.node_id
                          WHERE ni.project_id = ?1 AND ni.item_kind = 'file' AND n.present = 1",
                         params![node_id],
@@ -3990,6 +4369,49 @@ impl Db {
     }
 
     pub fn quick_open(&self, query: &str, limit: usize) -> DbResult<Vec<QuickOpenResult>> {
+        self.quick_open_interruptible(query, limit, None)
+    }
+
+    /// [`Self::quick_open`] that stops soon after `cancel` is set, with an error.
+    pub fn quick_open_interruptible(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> DbResult<Vec<QuickOpenResult>> {
+        if fold_search_text(query.trim()).chars().count() < 2 {
+            return Ok(Vec::new());
+        }
+        // Half the processor, at most four cores: the rest stays with whatever else runs.
+        let shares = if self.path.is_none() {
+            1
+        } else {
+            thread::available_parallelism().map_or(1, |cores| (cores.get() as i64 / 2).clamp(1, 4))
+        };
+        let mut results = self.quick_open_rows(query, shares, cancel)?;
+        results.retain(|result| result.score > 0);
+        let mut results = sort_quick_open(results);
+        results.dedup_by_key(|result| result.node_id);
+        results.truncate(limit);
+        Ok(results)
+    }
+
+    /// The first [`QUICK_OPEN_MAX_ROWS`] rows that match, in the project tree's order. Every
+    /// row's name has to be looked at, which takes seconds on a large catalogue, so `shares`
+    /// connections each read a part of the ids. The first rows of each part always hold the
+    /// first rows of all.
+    fn quick_open_rows(
+        &self,
+        query: &str,
+        shares: i64,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> DbResult<Vec<QuickOpenResult>> {
+        // The folded key is "<name>\n<path>", so a token can never bridge the
+        // two: every token comes from split_whitespace and a newline is
+        // whitespace.
+        const FILE_RAW: &str = "lower(nav_item.display_name) || CHAR(10) || lower(nav_item.path)";
+        const PROJECT_RAW: &str =
+            "lower(COALESCE(project.name, '')) || CHAR(10) || lower(COALESCE(project.path, ''))";
         // Every token is carried twice: folded, and lowercased the way this used
         // to do it. A row that already has its folded key is matched on the fold;
         // a row that does not — one written before the column existed, and not yet
@@ -4005,76 +4427,95 @@ impl Db {
                 } else {
                     folded
                 };
-                (folded, raw.to_string())
+                [folded, raw.to_string()]
             })
             .collect::<Vec<_>>();
-        if fold_search_text(query.trim()).chars().count() < 2 || terms.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.with_read_conn(|conn| {
-            // The folded key is "<name>\n<path>", so a token can never bridge the
-            // two: every token comes from split_whitespace and a newline is
-            // whitespace.
-            const FILE_RAW: &str =
-                "lower(nav_item.display_name) || CHAR(10) || lower(nav_item.path)";
-            const PROJECT_RAW: &str =
-                "lower(COALESCE(project.name, '')) || CHAR(10) || lower(COALESCE(project.path, ''))";
-            let file_hit = format!(
+        let file_hit = |[_, raw]: &[String; 2]| {
+            // Folding works letter by letter, so a folded key holds everything the
+            // plain spelling would find. Only a token that folds to nothing
+            // (combining marks alone) is looked for in the plain text of every row.
+            let without_key = if fold_search_text(raw).is_empty() {
+                ""
+            } else {
+                "nav_item.search_fold IS NULL AND "
+            };
+            format!(
                 "(instr(COALESCE(nav_item.search_fold, {FILE_RAW}), ?) > 0
-                  OR instr({FILE_RAW}, ?) > 0)"
-            );
-            let project_hit = format!(
-                "(instr(COALESCE(project.search_fold, {PROJECT_RAW}), ?) > 0
-                  OR instr({PROJECT_RAW}, ?) > 0)"
-            );
-            let any_file_match = terms
-                .iter()
-                .map(|_| file_hit.clone())
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            let all_context_match = terms
-                .iter()
-                .map(|_| format!("({file_hit} OR {project_hit})"))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let sql = format!(
-                "SELECT nav_item.node_id, nav_item.project_id, nav_item.display_name,
-                        nav_item.path, nav_item.item_kind,
-                        COALESCE(project.name, ''), COALESCE(project.path, '')
-                 FROM nav_item
-                 JOIN node AS project ON project.id = nav_item.project_id
-                 WHERE nav_item.node_id IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM scan_root sr_adhoc WHERE sr_adhoc.path = project.path AND sr_adhoc.adhoc = 1)
-                   AND ({any_file_match})
-                   AND ({all_context_match})
-                 ORDER BY nav_item.priority, nav_item.sort_key, nav_item.id
-                 LIMIT 5000"
-            );
-            // Bind order mirrors the clauses above: the file test takes its two
-            // spellings once per term, then the file-or-project test takes four.
-            let mut search_terms = Vec::with_capacity(terms.len() * 6);
-            for (folded, raw) in &terms {
-                search_terms.extend([folded.as_str(), raw.as_str()]);
+                  OR ({without_key}instr({FILE_RAW}, ?) > 0))"
+            )
+        };
+        let project_hit = format!(
+            "(instr(COALESCE(project.search_fold, {PROJECT_RAW}), ?) > 0
+              OR instr({PROJECT_RAW}, ?) > 0)"
+        );
+        let any_file_match = terms.iter().map(file_hit).collect::<Vec<_>>().join(" OR ");
+        // Bind order mirrors the clauses: every test takes one term's two spellings.
+        let mut bind = terms.concat();
+        let mut every_term = String::new();
+        // A single term that is in the file needs no second look at the file or the project.
+        if terms.len() > 1 {
+            for term in &terms {
+                every_term.push_str(&format!(" AND ({} OR {project_hit})", file_hit(term)));
+                bind.extend([term.clone(), term.clone()].concat());
             }
-            for (folded, raw) in &terms {
-                search_terms.extend([
-                    folded.as_str(),
-                    raw.as_str(),
-                    folded.as_str(),
-                    raw.as_str(),
-                ]);
-            }
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(search_terms), quick_open_row(query))?;
-            let mut results = collect_rows(rows)?
+        }
+        let sql = format!(
+            "SELECT nav_item.node_id, nav_item.project_id, nav_item.display_name,
+                    nav_item.path, nav_item.item_kind,
+                    COALESCE(project.name, ''), COALESCE(project.path, ''),
+                    nav_item.priority, nav_item.sort_key, nav_item.id
+             FROM nav_item NOT INDEXED
+             CROSS JOIN node AS project ON project.id = nav_item.project_id
+             WHERE nav_item.id > ? AND nav_item.id <= ?
+               AND ({any_file_match}){every_term}
+               AND nav_item.node_id IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM scan_root sr_adhoc WHERE sr_adhoc.path = project.path AND sr_adhoc.adhoc = 1)
+             ORDER BY nav_item.priority, nav_item.sort_key, nav_item.id
+             LIMIT {QUICK_OPEN_MAX_ROWS}"
+        );
+        let last_id = self
+            .with_read_conn(|conn| count_i64(conn, "SELECT COALESCE(MAX(id), 0) FROM nav_item"))?;
+        // The ends are open, so a row added since `last_id` was read is still looked at.
+        let edge = |share: i64| match share {
+            0 => i64::MIN,
+            last if last == shares => i64::MAX,
+            inner => last_id * inner / shares,
+        };
+        let read = |share: i64| {
+            let ids = [edge(share), edge(share + 1)];
+            self.with_read_conn(|conn| {
+                run_interruptible_step(conn, cancel, |conn| {
+                    let values = ids
+                        .iter()
+                        .map(|id| id as &dyn rusqlite::ToSql)
+                        .chain(bind.iter().map(|term| term as &dyn rusqlite::ToSql));
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mut result = quick_open_row(query);
+                    let rows = stmt.query_map(params_from_iter(values), |row| {
+                        let place: (i64, String, i64) = (row.get(7)?, row.get(8)?, row.get(9)?);
+                        Ok((place, result(row)?))
+                    })?;
+                    collect_rows(rows)
+                })
+            })
+        };
+        let read = &read;
+        let mut rows = thread::scope(|scope| {
+            (0..shares)
+                .map(|share| scope.spawn(move || read(share)))
+                .collect::<Vec<_>>()
                 .into_iter()
-                .filter(|result| result.score > 0)
-                .collect::<Vec<_>>();
-            results = sort_quick_open(results);
-            results.dedup_by_key(|result| result.node_id);
-            results.truncate(limit);
-            Ok(results)
-        })
+                .map(|reader| {
+                    reader
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<DbResult<Vec<_>>>()
+        })?
+        .concat();
+        rows.sort_by(|(left, _), (right, _)| left.cmp(right));
+        rows.truncate(QUICK_OPEN_MAX_ROWS);
+        Ok(rows.into_iter().map(|(_, result)| result).collect())
     }
 
     pub fn search_documents(&self, query: &str, limit: usize) -> DbResult<Vec<DocumentHit>> {
@@ -4113,7 +4554,10 @@ impl Db {
         })
     }
 
-    /// The files "Include code" may read, in a fixed order, at most `max`.
+    /// The files "Include code" may read, in a fixed order, at most `max`. Only files whose
+    /// name is code count towards `max`: a project full of data, images or build output
+    /// must not use it up before its code is reached. The smallest projects come first, so
+    /// a search that can't read everything leaves out a huge project, not many small ones.
     /// The caller still applies the current privacy rules to each path.
     pub fn code_search_candidates(
         &self,
@@ -4125,40 +4569,74 @@ impl Db {
         let path_filter = substring_filter(path_filter).map(|path| path.replace('\\', "/"));
         let name_filter = substring_filter(name_filter);
         self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT ni.node_id, ni.project_id, ni.display_name, ni.path, n.path, n.size_apparent
+            let mut projects = conn.prepare(
+                "SELECT project.id FROM node project
+                 WHERE project.kind = 'project'
+                   AND (?1 IS NULL OR project.id = ?1)
+                   AND (?1 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM scan_root sr_adhoc WHERE sr_adhoc.path = project.path AND sr_adhoc.adhoc = 1))
+                   AND COALESCE(json_extract(project.attributes, '$.source'), 'fixture') <> 'fixture'
+                 ORDER BY (SELECT COUNT(*) FROM nav_item WHERE project_id = project.id), project.id",
+            )?;
+            // The paths come from an index alone, and only the rows of code files are read:
+            // reading every row of a large project takes many times longer. A file's name is
+            // part of its path, so the name filter can rule paths out here too.
+            let mut paths = conn.prepare(
+                "SELECT id, path FROM nav_item
+                 WHERE project_id = ?1
+                   AND (?2 IS NULL OR instr(lower(path), ?2) > 0)
+                   AND (?3 IS NULL OR instr(lower(path), ?3) > 0)",
+            )?;
+            let mut file = conn.prepare(
+                "SELECT ni.priority, ni.sort_key,
+                        ni.node_id, ni.project_id, ni.display_name, ni.path, n.path, n.size_apparent
                  FROM nav_item ni
                  JOIN node n ON n.id = ni.node_id AND n.present = 1
-                 JOIN node project ON project.id = ni.project_id AND project.kind = 'project'
-                 WHERE ni.item_kind = 'file'
+                 WHERE ni.id = ?1
+                   AND ni.item_kind = 'file'
                    AND ni.is_markdown = 0
                    AND ni.is_sensitive = 0
                    AND ni.protected_level IS NULL
                    AND ni.collapse_default = 0
                    AND n.path IS NOT NULL
                    AND n.path NOT LIKE 'fixture://%'
-                   AND (?1 IS NULL OR ni.project_id = ?1)
-                   AND (?1 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM scan_root sr_adhoc WHERE sr_adhoc.path = project.path AND sr_adhoc.adhoc = 1))
-                   AND (?2 IS NULL OR instr(lower(ni.path), ?2) > 0)
-                   AND (?3 IS NULL OR instr(lower(ni.display_name), ?3) > 0)
-                   AND COALESCE(json_extract(project.attributes, '$.source'), 'fixture') <> 'fixture'
-                 ORDER BY ni.project_id, ni.priority, ni.sort_key
-                 LIMIT ?4",
+                   AND (?2 IS NULL OR instr(lower(ni.display_name), ?2) > 0)",
             )?;
-            let rows = stmt.query_map(
-                params![project_id, path_filter, name_filter, max as i64],
-                |row| {
-                    Ok(CodeSearchCandidate {
-                        node_id: row.get(0)?,
-                        project_id: row.get(1)?,
-                        title: row.get(2)?,
-                        path: row.get(3)?,
-                        absolute_path: row.get(4)?,
-                        size: row.get(5)?,
-                    })
-                },
-            )?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            let mut candidates = Vec::new();
+            let projects = projects.query_map([project_id], |row| row.get::<_, i64>(0))?;
+            for project in collect_rows(projects)? {
+                let mut found = Vec::new();
+                let mut rows = paths.query(params![project, path_filter, name_filter])?;
+                while let Some(row) = rows.next()? {
+                    if !hangar_protect::should_search_code(row.get_ref(1)?.as_str().unwrap_or("")) {
+                        continue;
+                    }
+                    let nav_id: i64 = row.get(0)?;
+                    found.extend(
+                        file.query_row(params![nav_id, name_filter], |row| {
+                            let order = (row.get::<_, i64>(0)?, row.get::<_, String>(1)?, nav_id);
+                            Ok((
+                                order,
+                                CodeSearchCandidate {
+                                    node_id: row.get(2)?,
+                                    project_id: row.get(3)?,
+                                    title: row.get(4)?,
+                                    path: row.get(5)?,
+                                    absolute_path: row.get(6)?,
+                                    size: row.get(7)?,
+                                },
+                            ))
+                        })
+                        .optional()?,
+                    );
+                }
+                found.sort_by(|left, right| left.0.cmp(&right.0));
+                candidates.extend(found.into_iter().map(|(_, candidate)| candidate));
+                if candidates.len() >= max {
+                    break;
+                }
+            }
+            candidates.truncate(max);
+            Ok(candidates)
         })
     }
 
@@ -4413,13 +4891,20 @@ impl Db {
     }
 
     pub fn project_graph_map(&self, project_id: i64, limit: usize) -> DbResult<GraphMap> {
-        self.with_writer(|conn| {
+        // A writer is a new encrypted connection: open one only when links must be rebuilt.
+        let ready = self.with_read_conn(|conn| {
             ensure_relationship_inputs_stable(conn)?;
-            if !relationship_family_ready(conn, project_id, RELATIONSHIP_FAMILY_WORKFLOW)? {
-                rebuild_project_workflow_edges(conn, project_id)?;
-            }
-            Ok(())
+            relationship_family_ready(conn, project_id, RELATIONSHIP_FAMILY_WORKFLOW)
         })?;
+        if !ready {
+            self.with_writer(|conn| {
+                ensure_relationship_inputs_stable(conn)?;
+                if !relationship_family_ready(conn, project_id, RELATIONSHIP_FAMILY_WORKFLOW)? {
+                    rebuild_project_workflow_edges(conn, project_id)?;
+                }
+                Ok(())
+            })?;
+        }
         self.with_read_conn(|conn| load_project_graph_map(conn, project_id, limit))
     }
 
@@ -4516,6 +5001,7 @@ impl Db {
             include_partial: false,
             include_fixture_projects: true,
             limit,
+            largest_first: false,
         })
     }
 
@@ -8118,9 +8604,6 @@ impl Db {
                    AND NOT EXISTS (SELECT 1 FROM scan_root sr_adhoc WHERE sr_adhoc.path = p.path AND sr_adhoc.adhoc = 1)",
                 include_fixture_projects,
             )?;
-            // Every row count in one pass over nav_item. One count per
-            // question would mean six passes, each through a project index plus a
-            // table lookup per row, which is slow on a large catalogue.
             let (
                 total_items,
                 context_files,
@@ -9788,6 +10271,8 @@ CREATE INDEX IF NOT EXISTS idx_nav_project_parent ON nav_item(project_id, parent
 -- is looked up by these instead of reading every file of the project.
 CREATE INDEX IF NOT EXISTS idx_nav_project_path_nocase ON nav_item(project_id, path COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_nav_project_name_nocase ON nav_item(project_id, display_name COLLATE NOCASE);
+-- SQLite also picks this one to read every row of a project, in an order that jumps all
+-- over the table (3 to 4 times slower): such a read names `idx_nav_context` instead.
 CREATE INDEX IF NOT EXISTS idx_nav_project_path_length ON nav_item(project_id, length(path));
 CREATE INDEX IF NOT EXISTS idx_nav_context ON nav_item(project_id, is_context, priority);
 CREATE INDEX IF NOT EXISTS idx_nav_parent ON nav_item(parent_nav_id);
@@ -10199,19 +10684,8 @@ fn ensure_document_fts_locator_schema(conn: &Connection) -> DbResult<()> {
     ensure_column(conn, "document_index", "fts_rowid", "INTEGER")?;
     ensure_column(conn, "document_index", "content_hash", "TEXT")?;
     if locator_already_present {
-        let needs_repair = conn.query_row(
-            "SELECT EXISTS(
-               SELECT 1
-               FROM document_index di
-               LEFT JOIN document_fts fts
-                 ON fts.rowid = di.fts_rowid
-                AND fts.project_id = di.project_id
-                AND fts.node_id = di.node_id
-               WHERE di.fts_rowid IS NULL OR fts.rowid IS NULL
-             )",
-            [],
-            |row| row.get::<_, i64>(0),
-        )? != 0;
+        let needs_repair =
+            conn.query_row(DOCUMENT_TEXT_LOST_SQL, [], |row| row.get::<_, i64>(0))? != 0;
         if !needs_repair {
             return Ok(());
         }
@@ -14822,15 +15296,7 @@ fn reconcile_stale_context_classification(conn: &Connection) -> DbResult<()> {
 }
 
 fn stale_disk_summary(conn: &Connection) -> DbResult<String> {
-    let fingerprinted = count_i64(
-        conn,
-        "SELECT COUNT(*) FROM node
-         WHERE kind = 'file'
-           AND present = 1
-           AND path NOT LIKE 'fixture://%'
-           AND mtime IS NOT NULL
-           AND size_apparent IS NOT NULL",
-    )?;
+    let fingerprinted = count_i64(conn, TRACKED_FILES_SQL)?;
     if fingerprinted == 0 {
         return Ok(
             "Nothing to re-check on disk yet (only example projects, or files without size and date details)."
@@ -15107,8 +15573,27 @@ fn invalidate_all_workflow_relationships(conn: &Connection) -> DbResult<()> {
         "DELETE FROM setting WHERE key LIKE 'graph.workflow.v3.project.%'",
         [],
     )?;
-    // A Markdown link into another project resolves only once that project is listed: the
-    // projects whose links leave their folder are linked again on next use.
+    // A Markdown link into another project resolves only once that project is listed.
+    mark_links_that_leave_their_project_pending(conn)
+}
+
+/// Links an earlier version couldn't follow into another project are worked out again, once:
+/// until then a cleanup check would offer files that another project uses.
+const RELINKED_ACROSS_PROJECTS_SETTING: &str = "maintenance.links_across_projects.v1";
+
+fn relink_links_that_leave_their_project_once(conn: &Connection) -> DbResult<()> {
+    if setting_value(conn, RELINKED_ACROSS_PROJECTS_SETTING)?.is_some() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    mark_links_that_leave_their_project_pending(&tx)?;
+    set_setting(&tx, RELINKED_ACROSS_PROJECTS_SETTING, "complete")?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The projects with an unresolved link out of their folder are linked again on next use.
+fn mark_links_that_leave_their_project_pending(conn: &Connection) -> DbResult<()> {
     conn.execute(
         "INSERT INTO relationship_index_state(project_id, family, schema_version, state)
          SELECT DISTINCT ni.project_id, ?1, ?2, 'pending'
@@ -15420,14 +15905,7 @@ fn rebuild_project_markdown_edges_interruptible(
         None,
     )?;
 
-    let mut docs_stmt = conn.prepare(
-        "SELECT ni.id, di.node_id, ni.path, di.links_json
-         FROM document_index di
-         JOIN nav_item ni
-           ON ni.project_id = di.project_id AND ni.node_id = di.node_id
-         WHERE di.project_id = ?1
-           AND ni.project_id = ?1",
-    )?;
+    let mut docs_stmt = conn.prepare(PROJECT_DOCUMENT_LINKS_SQL)?;
     let rows = docs_stmt.query_map(params![project_id], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -15459,13 +15937,7 @@ fn rebuild_project_markdown_edges_interruptible(
             |row| row.get(0),
         )
         .optional()?;
-    let mut find_by_full_path = conn.prepare(
-        "SELECT ni.id, n.id FROM node n
-         JOIN nav_item ni ON ni.node_id = n.id
-         WHERE n.path = ?1 COLLATE NOCASE
-         ORDER BY ni.project_id, ni.id
-         LIMIT 1",
-    )?;
+    let mut full_paths = FullPathLookup::new(conn)?;
     let mut next_edges = Vec::<(i64, i64, i64, String, String)>::new();
     let mut next_issues = Vec::<(i64, String, String, String, String)>::new();
 
@@ -15489,7 +15961,7 @@ fn rebuild_project_markdown_edges_interruptible(
                     project_root.as_deref(),
                     &source_path,
                     &link.target,
-                    &mut find_by_full_path,
+                    &mut full_paths,
                 )? {
                     if target_node_id != source_node_id {
                         next_edges.push((
@@ -16600,10 +17072,11 @@ fn load_project_graph_map_with(
     let mut stmt = conn.prepare(
         "SELECT ni.node_id, ni.project_id, ni.path, n.path, ni.display_name, ni.item_kind,
                 COALESCE(ni.aggregate_physical_bytes, n.size_allocated, n.size_apparent),
-                ni.is_sensitive, ni.protected_level, n.is_reparse, n.reparse_kind
+                ni.is_sensitive, ni.protected_level, n.is_reparse, n.reparse_kind,
+                ni.priority, ni.sort_key
          FROM nav_item ni
          JOIN node n ON n.id = ni.node_id
-         WHERE ni.project_id = ?1
+         WHERE ni.id = ?1
            AND ni.node_id IS NOT NULL
            AND n.present = 1
            AND ni.is_sensitive = 0
@@ -16642,28 +17115,48 @@ fn load_project_graph_map_with(
                OR lower(ni.path) LIKE '%/.ollama/models'
                OR lower(ni.path) LIKE '%/.ollama/models/%'
              ))
-           )
-         ORDER BY ni.priority, ni.sort_key, ni.id",
+           )",
     )?;
-    let rows = stmt.query_map(params![project_id], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, Option<i64>>(6)?
-                .map(|value| value.max(0) as u64),
-            row.get::<_, i64>(7)? == 1,
-            row.get::<_, Option<String>>(8)?,
-            row.get::<_, i64>(9)? == 1,
-            row.get::<_, Option<String>>(10)?,
-        ))
-    })?;
-    let rows = collect_rows(rows)?;
-    drop(stmt);
-    for row in rows {
+    // The paths come from an index alone, and only the few rows that can be a model, a
+    // workflow or a cache folder are read: reading every row of a large project takes
+    // seconds.
+    let mut paths = conn.prepare("SELECT id, path FROM nav_item WHERE project_id = ?1")?;
+    let mut found = Vec::new();
+    let mut listed = paths.query([project_id])?;
+    while let Some(item) = listed.next()? {
+        let path = item.get_ref(1)?.as_str().unwrap_or_default();
+        if !(is_model_path(path)
+            || is_workflow_candidate_path(path)
+            || is_cache_path(path, "directory"))
+        {
+            continue;
+        }
+        let nav_id: i64 = item.get(0)?;
+        let row = stmt
+            .query_row([nav_id], |row| {
+                Ok((
+                    (row.get::<_, i64>(11)?, row.get::<_, String>(12)?, nav_id),
+                    (
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<i64>>(6)?
+                            .map(|value| value.max(0) as u64),
+                        row.get::<_, i64>(7)? == 1,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, i64>(9)? == 1,
+                        row.get::<_, Option<String>>(10)?,
+                    ),
+                ))
+            })
+            .optional()?;
+        found.extend(row);
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    for (_, row) in found {
         let (
             node_id,
             owner_project_id,
@@ -17204,77 +17697,68 @@ fn load_duplicate_model_graph_warnings(
     let mut edges = Vec::new();
     let mut issues = Vec::new();
     let mut seen_edges = HashSet::<(i64, i64)>::new();
-    for (_size, same_size) in by_size {
-        if same_size.len() < 2 {
+    // Largest first, always the same way: the map is cut at its limit after these are
+    // added, so an order that changes from call to call would show other files each time.
+    for (_, mut members) in same_beginning(by_size) {
+        if members.len() < 2 || !has_distinct_physical_members(&members) {
             continue;
         }
-        let mut by_hash: HashMap<String, Vec<DuplicateCandidateRow>> = HashMap::new();
-        for row in same_size {
-            if let Some(hash) = partial_hash_for_candidate(&row) {
-                by_hash.entry(hash).or_default().push(row);
-            }
+        if !members
+            .iter()
+            .any(|member| visible_model_ids.contains(&member.node_id))
+        {
+            continue;
         }
-        for (_hash, mut members) in by_hash {
-            if members.len() < 2 || !has_distinct_physical_members(&members) {
-                continue;
-            }
-            if !members
-                .iter()
-                .any(|member| visible_model_ids.contains(&member.node_id))
-            {
-                continue;
-            }
-            members.sort_by(|left, right| {
-                visible_model_ids
-                    .contains(&right.node_id)
-                    .cmp(&visible_model_ids.contains(&left.node_id))
-                    .then_with(|| left.project_id.cmp(&right.project_id))
-                    .then_with(|| left.path.cmp(&right.path))
+        members.sort_by(|left, right| {
+            visible_model_ids
+                .contains(&right.node_id)
+                .cmp(&visible_model_ids.contains(&left.node_id))
+                .then_with(|| left.project_id.cmp(&right.project_id))
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        let member_count = members.len();
+        let evidence = format!(
+            "{member_count} model files share {} bytes and the first {} KiB hash. Full hash confirmation is deferred.",
+            members[0].size_bytes,
+            DUPLICATE_PARTIAL_HASH_BYTES / 1024
+        );
+        for member in members
+            .iter()
+            .filter(|member| visible_model_ids.contains(&member.node_id))
+            .take(16)
+        {
+            issues.push(GraphIssue {
+                node_id: member.node_id,
+                project_id: Some(member.project_id),
+                source_path: Some(member.path.clone()),
+                kind: "duplicate_model_candidate".to_string(),
+                confidence: "Medium".to_string(),
+                target: format!("{member_count} model candidates"),
+                evidence: Some(evidence.clone()),
             });
-            let member_count = members.len();
-            let evidence = format!(
-                "{member_count} model files share {} bytes and the first {} KiB hash. Full hash confirmation is deferred.",
-                members[0].size_bytes,
-                DUPLICATE_PARTIAL_HASH_BYTES / 1024
-            );
-            for member in members
-                .iter()
-                .filter(|member| visible_model_ids.contains(&member.node_id))
-                .take(16)
-            {
-                issues.push(GraphIssue {
-                    node_id: member.node_id,
-                    project_id: Some(member.project_id),
-                    source_path: Some(member.path.clone()),
-                    kind: "duplicate_model_candidate".to_string(),
-                    confidence: "Medium".to_string(),
-                    target: format!("{member_count} model candidates"),
-                    evidence: Some(evidence.clone()),
-                });
-            }
-            let edge_members = members.iter().take(20).collect::<Vec<_>>();
-            for (index, left) in edge_members.iter().enumerate() {
-                for right in edge_members.iter().skip(index + 1) {
-                    if !visible_model_ids.contains(&left.node_id)
-                        && !visible_model_ids.contains(&right.node_id)
-                    {
-                        continue;
-                    }
-                    let (source, target) = if left.node_id <= right.node_id {
-                        (left.node_id, right.node_id)
-                    } else {
-                        (right.node_id, left.node_id)
-                    };
-                    if seen_edges.insert((source, target)) {
-                        edges.push(GraphEdge {
-                            source_node_id: source,
-                            target_node_id: target,
-                            source_project_id: None,
-                            kind: "duplicate_model_candidate".to_string(),
-                            confidence: "Medium".to_string(),
-                            evidence: Some(evidence.clone()),
-                        });
-                    }
+        }
+        let edge_members = members.iter().take(20).collect::<Vec<_>>();
+        for (index, left) in edge_members.iter().enumerate() {
+            for right in edge_members.iter().skip(index + 1) {
+                if !visible_model_ids.contains(&left.node_id)
+                    && !visible_model_ids.contains(&right.node_id)
+                {
+                    continue;
+                }
+                let (source, target) = if left.node_id <= right.node_id {
+                    (left.node_id, right.node_id)
+                } else {
+                    (right.node_id, left.node_id)
+                };
+                if seen_edges.insert((source, target)) {
+                    edges.push(GraphEdge {
+                        source_node_id: source,
+                        target_node_id: target,
+                        source_project_id: None,
+                        kind: "duplicate_model_candidate".to_string(),
+                        confidence: "Medium".to_string(),
+                        evidence: Some(evidence.clone()),
+                    });
                 }
             }
         }
@@ -17381,13 +17865,16 @@ fn load_orphan_asset_candidates(
                 COALESCE(ni.aggregate_physical_bytes, n.size_allocated, n.size_apparent, 0),
                 ni.aggregate_bytes_partial
          FROM nav_item ni JOIN node n ON n.id = ni.node_id
-         WHERE ni.project_id = ?1
+         WHERE ni.id = ?1
            AND ni.item_kind = 'file' AND ni.is_context = 0 AND ni.is_sensitive = 0
            AND ni.protected_level IS NULL AND n.present = 1
            AND COALESCE(ni.aggregate_physical_bytes, n.size_allocated, n.size_apparent, 0) >= ?2
-           AND (?3 = 1 OR ni.aggregate_bytes_partial = 0)
-         ORDER BY ni.path",
+           AND (?3 = 1 OR ni.aggregate_bytes_partial = 0)",
     )?;
+    // The paths come from an index alone, and only the rows of the kinds of file this
+    // search lists are read.
+    let mut paths =
+        tx.prepare("SELECT id, path FROM nav_item WHERE project_id = ?1 ORDER BY path")?;
     let mut incoming_link = tx.prepare("SELECT 1 FROM edge WHERE target_node_id = ?1 LIMIT 1")?;
     let mut unresolved = tx.prepare(
         "SELECT ri.target
@@ -17399,6 +17886,13 @@ fn load_orphan_asset_candidates(
     let asset_kind = options.asset_kind.unwrap_or("all");
     let min_confidence = confidence_rank(options.min_confidence.unwrap_or("Low"));
     let limit = options.limit.min(5_000);
+    // Read in path order either way. For the largest, some more than asked for are held and cut
+    // back each time they fill up, so a project with very many never has them all in memory.
+    let room = if options.largest_first {
+        limit + 5_000
+    } else {
+        limit
+    };
     let mut result = OrphanCandidates {
         projects_not_checked,
         ..empty
@@ -17408,14 +17902,10 @@ fn load_orphan_asset_candidates(
         let workflow_uncertain =
             active_workflow_issue || workflow_issue_projects.contains(&project_id);
         let mut link_targets = None;
-        let mut rows = assets.query(params![
-            project_id,
-            min_size_bytes,
-            i64::from(options.include_partial),
-        ])?;
-        while let Some(row) = rows.next()? {
+        let mut listed = paths.query([project_id])?;
+        while let Some(item) = listed.next()? {
             check_cancelled(cancel)?;
-            let path: String = row.get(1)?;
+            let path: String = item.get(1)?;
             let Some((candidate_kind, confidence, reason)) = classify_orphan_candidate(&path)
             else {
                 continue;
@@ -17427,6 +17917,14 @@ fn load_orphan_asset_candidates(
             {
                 continue;
             }
+            let mut rows = assets.query(params![
+                item.get::<_, i64>(0)?,
+                min_size_bytes,
+                i64::from(options.include_partial),
+            ])?;
+            let Some(row) = rows.next()? else {
+                continue;
+            };
             let node_id: i64 = row.get(0)?;
             // Checked across all projects, including for a project-scoped search.
             if incoming_link.exists([node_id])? {
@@ -17454,7 +17952,10 @@ fn load_orphan_asset_candidates(
             }
             // The visible limit follows all eligibility checks; the count includes every match.
             result.total += 1;
-            if result.candidates.len() < limit {
+            if options.largest_first && result.candidates.len() == room {
+                keep_largest(&mut result.candidates, limit);
+            }
+            if result.candidates.len() < room {
                 result.candidates.push(OrphanCandidate {
                     node_id,
                     project_id,
@@ -17471,7 +17972,21 @@ fn load_orphan_asset_candidates(
             }
         }
     }
+    if options.largest_first {
+        keep_largest(&mut result.candidates, limit);
+    }
     Ok(result)
+}
+
+/// Keeps the `limit` largest, the largest first.
+fn keep_largest(candidates: &mut Vec<OrphanCandidate>, limit: usize) {
+    candidates.sort_by(|left, right| {
+        right
+            .physical_bytes
+            .cmp(&left.physical_bytes)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    candidates.truncate(limit);
 }
 
 // SQLite LIKE is ASCII case insensitive and ignores text after a NUL. Reversing by
@@ -17835,14 +18350,6 @@ fn load_lost_project_candidates(
             ))
         },
     )?;
-    // Every project's newest change in one pass when all projects are searched: per
-    // project it would walk the project's rows through an index with a lookup each, which is
-    // much slower on a large catalogue than one pass in table order.
-    let newest_by_project = if options.project_id.is_none() {
-        Some(newest_change_by_project(conn)?)
-    } else {
-        None
-    };
     for row in project_rows {
         let (id, name, path, apparent, physical, partial) = row?;
         if physical < options.min_size_bytes || (!options.include_partial && partial) {
@@ -17851,8 +18358,7 @@ fn load_lost_project_candidates(
         if !keyword.is_empty() && !lost_project_keyword_matches(&name, &path, &keyword) {
             continue;
         }
-        let mut signals =
-            lost_project_signals(conn, id, None, &name, &path, newest_by_project.as_ref())?;
+        let mut signals = lost_project_signals(conn, id, None, &name, &path)?;
         if partial {
             signals.push("partial_inventory".to_string());
         }
@@ -17929,7 +18435,7 @@ fn load_lost_project_candidates(
             continue;
         }
         let mut signals =
-            lost_project_signals(conn, candidate_project_id, Some(&path), &name, &path, None)?;
+            lost_project_signals(conn, candidate_project_id, Some(&path), &name, &path)?;
         if partial {
             signals.push("partial_inventory".to_string());
         }
@@ -17982,43 +18488,26 @@ fn lost_project_keyword_matches(name: &str, path: &str, keyword: &str) -> bool {
         .contains(keyword)
 }
 
-/// Each project's newest change date on disk (the largest `mtime` of its rows), in one
-/// pass over `nav_item` in table order. A project with no dated row is absent.
-const NEWEST_CHANGE_BY_PROJECT_SQL: &str =
-    "SELECT ni.project_id, MAX(CAST(n.mtime AS INTEGER)) FROM nav_item ni NOT INDEXED
-     JOIN node n ON n.id = ni.node_id
-     GROUP BY ni.project_id";
-
-fn newest_change_by_project(conn: &Connection) -> DbResult<HashMap<i64, i64>> {
-    let mut stmt = conn.prepare(NEWEST_CHANGE_BY_PROJECT_SQL)?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-    })?;
-    let mut newest = HashMap::new();
-    for row in rows {
-        if let (project_id, Some(change)) = row? {
-            newest.insert(project_id, change);
-        }
-    }
-    Ok(newest)
-}
-
 fn lost_project_signals(
     conn: &Connection,
     project_id: i64,
     path_prefix: Option<&str>,
     name: &str,
     path: &str,
-    newest_by_project: Option<&HashMap<i64, i64>>,
 ) -> DbResult<Vec<String>> {
+    // The folder ?2 and what is in it. `LIKE 'folder/%'` would take an `_` in the folder's
+    // name for any character. The `+` keeps SQLite from reading the whole folder: the rows
+    // are found another way, and are few.
+    const IN_FOLDER: &str = "(+ni.path = ?2 OR substr(ni.path, 1, length(?2) + 1) = ?2 || '/')";
     let mut signals = Vec::new();
     let recent_count: i64 = if let Some(prefix) = path_prefix {
-        let pattern = format!("{prefix}/%");
         conn.query_row(
-            "SELECT COUNT(*) FROM recent_item r
-             JOIN nav_item ni ON ni.node_id = r.node_id
-             WHERE ni.project_id = ?1 AND (ni.path = ?2 OR ni.path LIKE ?3)",
-            params![project_id, prefix, pattern],
+            &format!(
+                "SELECT COUNT(*) FROM recent_item r
+                 CROSS JOIN nav_item ni ON ni.node_id = r.node_id
+                 WHERE ni.project_id = ?1 AND {IN_FOLDER}"
+            ),
+            params![project_id, prefix],
             |row| row.get(0),
         )?
     } else {
@@ -18033,11 +18522,12 @@ fn lost_project_signals(
     }
 
     let context_count: i64 = if let Some(prefix) = path_prefix {
-        let pattern = format!("{prefix}/%");
         conn.query_row(
-            "SELECT COUNT(*) FROM nav_item
-             WHERE project_id = ?1 AND is_context = 1 AND (path = ?2 OR path LIKE ?3)",
-            params![project_id, prefix, pattern],
+            &format!(
+                "SELECT COUNT(*) FROM nav_item ni
+                 WHERE ni.project_id = ?1 AND ni.is_context = 1 AND {IN_FOLDER}"
+            ),
+            params![project_id, prefix],
             |row| row.get(0),
         )?
     } else {
@@ -18062,29 +18552,33 @@ fn lost_project_signals(
         }
     }
 
-    // Nothing in it changed for six months (the newest file's change date on disk).
-    let newest_change: Option<i64> = if let Some(prefix) = path_prefix {
-        let pattern = format!("{prefix}/%");
-        conn.query_row(
-            "SELECT MAX(CAST(n.mtime AS INTEGER)) FROM nav_item ni
-             JOIN node n ON n.id = ni.node_id
-             WHERE ni.project_id = ?1 AND (ni.path = ?2 OR ni.path LIKE ?3)",
-            params![project_id, prefix, pattern],
-            |row| row.get(0),
-        )?
-    } else if let Some(newest) = newest_by_project {
-        newest.get(&project_id).copied()
+    // Nothing in it changed for six months: no change date since then, and at least one
+    // date. The first file changed since then ends the read. `0` follows `/`, so what is in
+    // a folder lies between `folder/` and `folder0`: a range of the (project_id, path)
+    // index, where a pattern would read the whole project for each folder.
+    let changed_since = if path_prefix.is_some() {
+        "SELECT EXISTS(SELECT 1 FROM nav_item ni
+                       JOIN node n ON n.id = ni.node_id
+                       WHERE ni.project_id = ?1 AND ni.path = ?2
+                         AND CAST(n.mtime AS INTEGER) >= ?3)
+             OR EXISTS(SELECT 1 FROM nav_item ni
+                       JOIN node n ON n.id = ni.node_id
+                       WHERE ni.project_id = ?1 AND ni.path > ?2 || '/' AND ni.path < ?2 || '0'
+                         AND CAST(n.mtime AS INTEGER) >= ?3)"
     } else {
-        conn.query_row(
-            "SELECT MAX(CAST(n.mtime AS INTEGER)) FROM nav_item ni
-             JOIN node n ON n.id = ni.node_id
-             WHERE ni.project_id = ?1",
-            params![project_id],
+        "SELECT EXISTS(SELECT 1 FROM nav_item ni INDEXED BY idx_nav_context
+                       JOIN node n ON n.id = ni.node_id
+                       WHERE ni.project_id = ?1 AND CAST(n.mtime AS INTEGER) >= ?3)"
+    };
+    let any_changed_since = |since: i64| -> DbResult<bool> {
+        Ok(conn.query_row(
+            changed_since,
+            params![project_id, path_prefix, since],
             |row| row.get(0),
-        )?
+        )?)
     };
     let six_months_ago = chrono::Utc::now().timestamp() - LOST_UNCHANGED_SECONDS;
-    if newest_change.is_some_and(|newest| newest > 0 && newest < six_months_ago) {
+    if !any_changed_since(six_months_ago)? && any_changed_since(1)? {
         signals.push("not_changed_recently".to_string());
     }
 
@@ -18243,74 +18737,152 @@ fn load_duplicate_candidates(
     file_kind: &str,
     include_fixture_projects: bool,
 ) -> DbResult<DuplicateCandidates> {
-    let mut stmt = conn.prepare(
-        "WITH candidate AS (
-           SELECT ni.node_id, ni.project_id, p.name AS project_name, ni.path,
-                  ni.display_name, n.path AS absolute_path, n.size_apparent,
-                  COALESCE(n.size_allocated, n.size_apparent) AS physical_bytes,
-                  ni.aggregate_bytes_partial, n.volume_id, n.inode_key, n.attributes
-           FROM nav_item ni
-           JOIN node n ON n.id = ni.node_id
-           JOIN node p ON p.id = ni.project_id
-           WHERE ni.node_id IS NOT NULL
-             AND ni.item_kind = 'file'
-             AND ni.is_sensitive = 0
-             AND ni.protected_level IS NULL
-             AND n.present = 1
-             AND (n.is_reparse = 0 OR n.reparse_kind = 'cloud_local')
-             AND COALESCE(n.reparse_kind, '') <> 'cloud_placeholder'
-             AND n.size_apparent IS NOT NULL
-             AND n.size_apparent >= ?1
-             AND (?2 IS NULL OR ni.project_id = ?2)
-             AND (?3 = 1 OR COALESCE(json_extract(p.attributes, '$.source'), 'fixture') <> 'fixture')
-             AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM scan_root sr_adhoc WHERE sr_adhoc.path = p.path AND sr_adhoc.adhoc = 1))
-         ),
-         duplicate_size AS (
-           SELECT size_apparent
-           FROM candidate
-           GROUP BY size_apparent
-           HAVING COUNT(*) > 1
-           ORDER BY size_apparent DESC
-           LIMIT 250
-         )
-         SELECT c.node_id, c.project_id, c.project_name, c.path, c.display_name,
-                c.absolute_path, c.size_apparent, c.physical_bytes,
-                c.aggregate_bytes_partial, c.volume_id, c.inode_key, c.attributes
-         FROM candidate c
-         JOIN duplicate_size ds ON ds.size_apparent = c.size_apparent
-         ORDER BY c.size_apparent DESC, c.project_id, c.path
-         LIMIT 10000",
-    )?;
-    let rows = stmt.query_map(
-        params![min_size_bytes as i64, project_id, include_fixture_projects],
-        |row| {
-            let volume_id = row.get::<_, Option<String>>(9)?;
-            let inode_key = row.get::<_, Option<String>>(10)?;
-            Ok(DuplicateCandidateRow {
-                node_id: row.get(0)?,
-                project_id: row.get(1)?,
-                project_name: row.get(2)?,
-                path: row.get(3)?,
-                display_name: row.get(4)?,
-                absolute_path: row.get(5)?,
-                size_bytes: row.get::<_, i64>(6)?.max(0) as u64,
-                physical_bytes: row
-                    .get::<_, Option<i64>>(7)?
-                    .map(|value| value.max(0) as u64),
-                footprint_partial: row.get::<_, i64>(8)? == 1,
-                identity_key: volume_id
-                    .zip(inode_key)
-                    .map(|(volume, inode)| format!("{volume}:{inode}")),
-                attributes: row.get(11)?,
-            })
-        },
-    )?;
-
+    use rusqlite::types::Value;
+    // The files, the largest first. For all projects `idx_node_size` gives them in that
+    // order, so the search stops after the largest repeating sizes. For one project, or a
+    // rare type, only those rows are read, once, and sorted. CROSS JOIN keeps each of these
+    // starting where it says.
+    const NOT_ADHOC: &str = "NOT EXISTS (SELECT 1 FROM scan_root sr_adhoc WHERE sr_adhoc.path = p.path AND sr_adhoc.adhoc = 1)";
+    let (files, only, scope) = if let Some(project_id) = project_id {
+        (
+            "nav_item ni INDEXED BY idx_nav_context
+             CROSS JOIN node n ON n.id = ni.node_id",
+            "ni.project_id = ?2",
+            Value::Integer(project_id),
+        )
+    } else if let Some(rows) = rows_of_a_rare_type(conn, file_kind, min_size_bytes)? {
+        (
+            "json_each(?2) chosen
+             CROSS JOIN nav_item ni ON ni.id = chosen.value
+             CROSS JOIN node n ON n.id = ni.node_id",
+            NOT_ADHOC,
+            Value::Text(rows),
+        )
+    } else {
+        (
+            "node n
+             CROSS JOIN nav_item ni ON ni.node_id = n.id",
+            NOT_ADHOC,
+            Value::Null,
+        )
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT ni.node_id, ni.project_id, p.name AS project_name, ni.path,
+                ni.display_name, n.path AS absolute_path, n.size_apparent,
+                COALESCE(n.size_allocated, n.size_apparent) AS physical_bytes,
+                ni.aggregate_bytes_partial, n.volume_id, n.inode_key, n.attributes
+         FROM {files}
+         CROSS JOIN node p ON p.id = ni.project_id
+         WHERE {only}
+           AND ni.item_kind = 'file'
+           AND ni.is_sensitive = 0
+           AND ni.protected_level IS NULL
+           AND n.present = 1
+           AND (n.is_reparse = 0 OR n.reparse_kind = 'cloud_local')
+           AND COALESCE(n.reparse_kind, '') <> 'cloud_placeholder'
+           AND n.size_apparent >= ?1
+           AND (?3 = 1 OR COALESCE(json_extract(p.attributes, '$.source'), 'fixture') <> 'fixture')
+         ORDER BY n.size_apparent DESC"
+    ))?;
+    let mut rows = stmt.query(params![
+        min_size_bytes as i64,
+        scope,
+        include_fixture_projects
+    ])?;
+    // Only files of the chosen type outside the skipped folders use up the limits: larger
+    // files of another type, or in `node_modules`, must not hide the duplicates asked for.
     let mut candidates = Vec::new();
-    for row in rows {
-        candidates.push(row?);
+    let mut same_size: Vec<DuplicateCandidateRow> = Vec::new();
+    let mut sizes = 0;
+    loop {
+        let row = rows.next()?.map(duplicate_candidate_from_row).transpose()?;
+        if row.as_ref().map(|row| row.size_bytes) != same_size.first().map(|row| row.size_bytes) {
+            let mut same = std::mem::take(&mut same_size);
+            same.sort_by(|left, right| {
+                (left.project_id, &left.path).cmp(&(right.project_id, &right.path))
+            });
+            // A file listed by two projects is one file.
+            let mut seen = HashSet::new();
+            same.retain(|row| seen.insert(normalize_path(&row.absolute_path).to_ascii_lowercase()));
+            if same.len() > 1 {
+                sizes += 1;
+                candidates.extend(same);
+            }
+            if sizes == DUPLICATE_MAX_SIZES || candidates.len() >= DUPLICATE_MAX_FILES {
+                break;
+            }
+        }
+        let Some(row) = row else {
+            break;
+        };
+        if duplicate_search_wants(file_kind, &row.path) {
+            same_size.push(row);
+        }
     }
+    candidates.truncate(DUPLICATE_MAX_FILES);
     duplicate_groups_from_rows(candidates, limit, file_kind, None)
+}
+
+fn duplicate_search_wants(file_kind: &str, path: &str) -> bool {
+    duplicate_candidate_allowed_path(path) && asset_kind_matches(file_kind, &file_asset_kind(path))
+}
+
+/// The list rows (as a JSON array of ids) of the files of a chosen type, from their names
+/// alone. `None` when going by size is as good: every type is wanted, few files are that
+/// large, or files of this type are common. Otherwise a walk from the largest file passes
+/// nearly the whole list before it has met a few thousand models.
+fn rows_of_a_rare_type(
+    conn: &Connection,
+    file_kind: &str,
+    min_size_bytes: u64,
+) -> DbResult<Option<String>> {
+    if asset_kind_matches(file_kind, "other") {
+        return Ok(None);
+    }
+    let many_that_large: bool = conn.query_row(
+        "SELECT COUNT(*) > ?2 FROM (SELECT 1 FROM node WHERE size_apparent >= ?1 LIMIT ?2 + 1)",
+        params![min_size_bytes as i64, DUPLICATE_RARE_TYPE_FILES as i64],
+        |row| row.get(0),
+    )?;
+    if !many_that_large {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare("SELECT id, path FROM nav_item")?;
+    let mut rows = stmt.query([])?;
+    let mut found: Vec<i64> = Vec::new();
+    while let Some(row) = rows.next()? {
+        if duplicate_search_wants(file_kind, row.get_ref(1)?.as_str().unwrap_or_default()) {
+            found.push(row.get(0)?);
+            if found.len() > DUPLICATE_RARE_TYPE_FILES {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(json!(found).to_string()))
+}
+
+fn duplicate_candidate_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<DuplicateCandidateRow> {
+    let volume_id = row.get::<_, Option<String>>(9)?;
+    let inode_key = row.get::<_, Option<String>>(10)?;
+    Ok(DuplicateCandidateRow {
+        node_id: row.get(0)?,
+        project_id: row.get(1)?,
+        project_name: row.get(2)?,
+        path: row.get(3)?,
+        display_name: row.get(4)?,
+        absolute_path: row.get(5)?,
+        size_bytes: row.get::<_, i64>(6)?.max(0) as u64,
+        physical_bytes: row
+            .get::<_, Option<i64>>(7)?
+            .map(|value| value.max(0) as u64),
+        footprint_partial: row.get::<_, i64>(8)? == 1,
+        identity_key: volume_id
+            .zip(inode_key)
+            .map(|(volume, inode)| format!("{volume}:{inode}")),
+        attributes: row.get(11)?,
+    })
 }
 
 fn load_duplicate_candidates_for_node(
@@ -18726,48 +19298,37 @@ fn duplicate_groups_from_rows(
     }
 
     let mut groups = Vec::new();
-    for (size_bytes, same_size) in by_size {
-        if same_size.len() < 2 {
+    for ((Reverse(size_bytes), hash_partial), members) in same_beginning(by_size) {
+        if members.len() < 2 || !has_distinct_physical_members(&members) {
             continue;
         }
-        let mut by_hash: HashMap<String, Vec<DuplicateCandidateRow>> = HashMap::new();
-        for row in same_size {
-            if let Some(hash) = partial_hash_for_candidate(&row) {
-                by_hash.entry(hash).or_default().push(row);
-            }
-        }
-        for (hash_partial, members) in by_hash {
-            if members.len() < 2 || !has_distinct_physical_members(&members) {
-                continue;
-            }
-            let footprint_partial = members.iter().any(|member| member.footprint_partial);
-            let physical_bytes = duplicate_physical_bytes(&members);
-            groups.push(DuplicateGroup {
-                id: 0,
-                size_bytes,
-                hash_partial,
-                confidence: "Medium".to_string(),
-                reason: format!(
-                    "Same size and the same first {} KB, so these are possible duplicates. Compare every byte to be sure.",
-                    DUPLICATE_PARTIAL_HASH_BYTES / 1024
-                ),
-                member_count: members.len() as u64,
-                physical_bytes,
-                footprint_partial,
-                members: members
-                    .into_iter()
-                    .map(|member| DuplicateMember {
-                        node_id: member.node_id,
-                        project_id: member.project_id,
-                        project_name: member.project_name,
-                        path: member.path,
-                        display_name: member.display_name,
-                        physical_bytes: member.physical_bytes,
-                        footprint_partial: member.footprint_partial,
-                    })
-                    .collect(),
-            });
-        }
+        let footprint_partial = members.iter().any(|member| member.footprint_partial);
+        let physical_bytes = duplicate_physical_bytes(&members);
+        groups.push(DuplicateGroup {
+            id: 0,
+            size_bytes,
+            hash_partial,
+            confidence: "Medium".to_string(),
+            reason: format!(
+                "Same size and the same first {} KB, so these are possible duplicates. Compare every byte to be sure.",
+                DUPLICATE_PARTIAL_HASH_BYTES / 1024
+            ),
+            member_count: members.len() as u64,
+            physical_bytes,
+            footprint_partial,
+            members: members
+                .into_iter()
+                .map(|member| DuplicateMember {
+                    node_id: member.node_id,
+                    project_id: member.project_id,
+                    project_name: member.project_name,
+                    path: member.path,
+                    display_name: member.display_name,
+                    physical_bytes: member.physical_bytes,
+                    footprint_partial: member.footprint_partial,
+                })
+                .collect(),
+        });
     }
 
     groups.sort_by(|left, right| {
@@ -18827,6 +19388,49 @@ fn duplicate_candidate_allowed_path(path: &str) -> bool {
                 | "__pycache__"
         )
     })
+}
+
+/// The files that share their size with another, grouped by size, the largest first, and the
+/// hash of their first 64 KB. Opening a file costs far more than reading its beginning, so
+/// they are opened side by side.
+fn same_beginning(
+    by_size: HashMap<u64, Vec<DuplicateCandidateRow>>,
+) -> BTreeMap<(Reverse<u64>, String), Vec<DuplicateCandidateRow>> {
+    const READERS: usize = 8;
+    let rows: Vec<_> = by_size
+        .into_values()
+        .filter(|same_size| same_size.len() > 1)
+        .flatten()
+        .collect();
+    let hashes: Vec<Option<String>> = std::thread::scope(|scope| {
+        let readers: Vec<_> = rows
+            .chunks(rows.len().div_ceil(READERS).max(1))
+            .map(|part| {
+                scope.spawn(|| {
+                    part.iter()
+                        .map(partial_hash_for_candidate)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        readers
+            .into_iter()
+            .flat_map(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    let mut same = BTreeMap::<_, Vec<DuplicateCandidateRow>>::new();
+    for (row, hash) in rows.into_iter().zip(hashes) {
+        if let Some(hash) = hash {
+            same.entry((Reverse(row.size_bytes), hash))
+                .or_default()
+                .push(row);
+        }
+    }
+    same
 }
 
 fn partial_hash_for_candidate(row: &DuplicateCandidateRow) -> Option<String> {
@@ -20139,7 +20743,7 @@ fn resolve_outside_project(
     project_root: Option<&str>,
     source_path: &str,
     target: &str,
-    find_by_full_path: &mut rusqlite::Statement<'_>,
+    full_paths: &mut FullPathLookup<'_>,
 ) -> DbResult<Option<(i64, i64)>> {
     let Some(root) = project_root else {
         return Ok(None);
@@ -20176,10 +20780,57 @@ fn resolve_outside_project(
             value => parts.push(value.to_string()),
         }
     }
-    let absolute = parts.join("\\");
-    Ok(find_by_full_path
-        .query_row(params![absolute], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?)
+    full_paths.find(&parts.join("\\"))
+}
+
+/// Finds a listed file by its full path through the project folder it is in: that project and
+/// the path inside it say which file it is, and they have an index that ignores letter case.
+/// `node.path` has none, and it is written with `/` in a project whose folder was added so.
+struct FullPathLookup<'conn> {
+    /// Every project's folder, written with `\`, in the order of the project ids.
+    folders: Vec<(i64, String)>,
+    find: rusqlite::Statement<'conn>,
+}
+
+impl<'conn> FullPathLookup<'conn> {
+    fn new(conn: &'conn Connection) -> DbResult<Self> {
+        let mut stmt = conn.prepare(
+            "SELECT id, path FROM node
+             WHERE kind = 'project' AND path IS NOT NULL
+             ORDER BY id",
+        )?;
+        let folders = collect_rows(stmt.query_map([], |row| {
+            let path = normalize_path(&row.get::<_, String>(1)?);
+            let parts = path.split('/').filter(|part| !part.is_empty());
+            Ok((row.get(0)?, parts.collect::<Vec<_>>().join("\\")))
+        })?)?;
+        let find = conn.prepare(FIND_TARGET_NOCASE_SQL)?;
+        Ok(Self { folders, find })
+    }
+
+    /// The first project (by id) that lists a file with this full path, ignoring the case of
+    /// ASCII letters.
+    fn find(&mut self, absolute: &str) -> DbResult<Option<(i64, i64)>> {
+        for (project_id, folder) in &self.folders {
+            let Some(inside) = absolute
+                .get(..folder.len())
+                .filter(|start| start.eq_ignore_ascii_case(folder))
+                .and_then(|_| absolute[folder.len()..].strip_prefix('\\'))
+            else {
+                continue;
+            };
+            let found = self
+                .find
+                .query_row(params![project_id, normalize_path(inside)], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn resolve_relative_path(from_path: &str, target: &str) -> Option<String> {
@@ -20224,6 +20875,15 @@ fn should_record_unresolved_markdown_link(target: &str) -> bool {
     !target.is_empty() && !is_same_file_anchor(target) && !is_remote_target(target)
 }
 
+/// The links of a project's documents, shortest path first. CROSS JOIN: from the documents to
+/// their files, never through every file of the project, which can have a hundred times more.
+const PROJECT_DOCUMENT_LINKS_SQL: &str = "SELECT ni.id, di.node_id, ni.path, di.links_json
+     FROM document_index di
+     CROSS JOIN nav_item ni
+       ON ni.project_id = di.project_id AND ni.node_id = di.node_id
+     WHERE di.project_id = ?1
+       AND ni.project_id = ?1
+     ORDER BY length(ni.path), ni.id";
 /// A project's file by its path without letter case (ASCII), through
 /// `idx_nav_project_path_nocase`.
 const FIND_TARGET_NOCASE_SQL: &str = "SELECT id, node_id, path FROM nav_item
@@ -23281,6 +23941,109 @@ mod tests {
         );
     }
 
+    /// Later connections skip the key derivation, and still read and write the same encrypted
+    /// list that the saved key opens.
+    #[test]
+    fn later_connections_open_with_the_key_already_worked_out() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("codehangar.sqlite3");
+        let db = Db::open(&path).unwrap();
+        let derived = db.connection_key.as_deref().unwrap();
+        assert!(
+            derived.starts_with("x'") && derived.len() == 163,
+            "no derived key"
+        );
+        assert_ne!(Some(derived), db.cipher_key.as_deref());
+        db.set_mcp_read_only_mode(true).unwrap();
+        assert!(db.mcp_read_only_mode_value().unwrap());
+        drop(db);
+        assert!(!is_plaintext_sqlite_database(&path).unwrap());
+        assert!(Db::open(&path).unwrap().mcp_read_only_mode_value().unwrap());
+
+        // The derived key opens nothing but its own file.
+        let other = dir.path().join("other.sqlite3");
+        let db = Db::open(&path).unwrap();
+        drop(Db::open(&other).unwrap());
+        let conn = Connection::open(&other).unwrap();
+        assert!(
+            configure_file_read_connection(&conn, db.connection_key.as_deref().unwrap()).is_err()
+        );
+    }
+
+    /// Reading the catalogue in shares finds the same rows in the same order as one pass, also
+    /// when more than the 5,000 rows it scores match, and in rows without a folded key.
+    #[test]
+    fn quick_open_reads_the_same_rows_in_shares_as_in_one_pass() {
+        let dir = tempdir().unwrap();
+        let db = Db::open(dir.path().join("codehangar.sqlite3")).unwrap();
+        db.with_writer(|conn| {
+            let transaction = conn.transaction()?;
+            transaction.execute(
+                "INSERT INTO node(id, kind, path, name, first_seen_at, last_seen_at, present, attributes)
+                 VALUES(9400001, 'project', 'C:/real', 'Leçons', 't', 't', 1, '{\"source\":\"user\"}')",
+                [],
+            )?;
+            for index in 0..7_000_i64 {
+                let name = ["Leçon", "LECON", "notes", "É\u{301}tude"][index as usize % 4];
+                let name = format!("{name}-{index}.md");
+                let path = format!("part-{}/{name}", index % 13);
+                transaction.execute(
+                    "INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind,
+                                          priority, sort_key, search_fold)
+                     VALUES(?6, 9400001, 9400001, ?1, ?2, 'file', ?3, ?4, ?5)",
+                    params![
+                        path,
+                        name,
+                        index % 3,
+                        format!("{:03}", (index * 7919) % 500),
+                        (index % 5 != 0).then(|| search_fold_key(&name, &path)),
+                        // One id below every share's usual start.
+                        (index == 0).then_some(-5_i64),
+                    ],
+                )?;
+            }
+            Ok(transaction.commit()?)
+        })
+        .unwrap();
+        for query in [
+            "lecon",
+            "leçon",
+            "LEÇON part-7",
+            "md",
+            "étude",
+            "\u{301}",
+            "notes leçons",
+            "zzz",
+        ] {
+            let one = db.quick_open_rows(query, 1, None).unwrap();
+            assert_eq!(one.is_empty(), query == "zzz", "{query}");
+            if query == "leçon" {
+                assert!(one.iter().any(|row| row.label == "Leçon-0.md"));
+            }
+            assert_eq!(one.len() == QUICK_OPEN_MAX_ROWS, query == "md", "{query}");
+            for shares in [2, 4, 7] {
+                assert_eq!(
+                    db.quick_open_rows(query, shares, None).unwrap(),
+                    one,
+                    "{query}"
+                );
+            }
+        }
+
+        // A search that is no longer wanted gives up instead of answering.
+        let stop = Arc::new(AtomicBool::new(true));
+        assert!(db
+            .quick_open_interruptible("md", 20, Some(&stop))
+            .unwrap_err()
+            .to_string()
+            .contains("Cancelled"));
+        stop.store(false, Ordering::Relaxed);
+        assert_eq!(
+            db.quick_open_interruptible("md", 20, Some(&stop)).unwrap(),
+            db.quick_open("md", 20).unwrap()
+        );
+    }
+
     #[test]
     fn file_backed_reads_reuse_pooled_read_connections() {
         let dir = tempdir().unwrap();
@@ -24599,6 +25362,126 @@ mod tests {
     }
 
     #[test]
+    fn linking_a_project_reads_its_documents_not_all_its_files() {
+        let db = Db::open_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO node(id, kind, path, name, first_seen_at, last_seen_at)
+                 VALUES(7000000, 'project', 'fixture://many-files', 'many-files', 't', 't');
+                 WITH RECURSIVE n(i) AS (SELECT 7000001 UNION ALL SELECT i + 1 FROM n WHERE i < 7020000)
+                 INSERT INTO node(id, kind, path, name, first_seen_at, last_seen_at)
+                 SELECT i, 'file', 'fixture://many-files/f' || i, 'f' || i, 't', 't' FROM n;
+                 INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind, sort_key)
+                 SELECT id, 7000000, id, name, name, 'file', name FROM node WHERE id > 7000000;
+                 UPDATE nav_item SET path = 'docs/long-name.md' WHERE id = 7000500;
+                 INSERT INTO document_index(node_id, project_id, links_json, indexed_at)
+                 VALUES(7000500, 7000000, '[]', 't'), (7010000, 7000000, '[]', 't'),
+                       (7000700, 7000000, '[]', 't');",
+            )?;
+            let mut stmt = conn.prepare(PROJECT_DOCUMENT_LINKS_SQL)?;
+            let documents = stmt
+                .query_map([7_000_000_i64], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(documents, vec![7_000_700, 7_010_000, 7_000_500]);
+            let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(steps < 1_000, "{steps} VM steps for three documents");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_file_of_another_project_is_found_by_its_full_path() {
+        let db = Db::open_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                r"INSERT INTO node(id, kind, path, name, first_seen_at, last_seen_at) VALUES
+                    (7000001, 'project', 'C:\work\app', 'app', 't', 't'),
+                    (7000002, 'project', 'C:\work\app-assets\', 'app-assets', 't', 't'),
+                    (7000003, 'project', 'C:\work', 'work', 't', 't'),
+                    (7000004, 'project', NULL, 'no folder', 't', 't'),
+                    (7000020, 'file', 'C:\work\app-assets\Brand\Logo.svg', 'Logo.svg', 't', 't');
+                  INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind, sort_key)
+                  VALUES
+                    (7000300, 7000003, 7000020, 'app-assets/Brand/Logo.svg', 'Logo.svg', 'file', ''),
+                    (7000400, 7000002, 7000020, 'Brand/Logo.svg', 'Logo.svg', 'file', '');
+                  WITH RECURSIVE n(i) AS (SELECT 7100000 UNION ALL SELECT i + 1 FROM n WHERE i < 7105000)
+                  INSERT INTO node(id, kind, path, name, first_seen_at, last_seen_at)
+                  SELECT i, 'file', 'C:\work\' || i, i, 't', 't' FROM n;
+                  INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind, sort_key)
+                  SELECT id, 7000003, id, name, name, 'file', name FROM node WHERE id >= 7100000;",
+            )?;
+            let mut full_paths = FullPathLookup::new(conn)?;
+            // The first project by id wins, whatever the letter case and the row's own id.
+            assert_eq!(
+                full_paths.find(r"c:\WORK\app-assets\brand\logo.SVG")?,
+                Some((7_000_400, 7_000_020))
+            );
+            conn.execute("DELETE FROM nav_item WHERE id = 7000400", [])?;
+            assert_eq!(
+                full_paths.find(r"C:\work\app-assets\Brand\Logo.svg")?,
+                Some((7_000_300, 7_000_020))
+            );
+            for missing in [
+                r"C:\work\app-assets\Brand",
+                r"C:\work\app-assets",
+                r"C:\work\app\Brand\Logo.svg",
+                r"D:\work\app-assets\Brand\Logo.svg",
+                "",
+            ] {
+                assert_eq!(full_paths.find(missing)?, None, "{missing}");
+            }
+            // Through an index each time, never by reading every path of a project.
+            let steps = full_paths
+                .find
+                .get_status(rusqlite::StatementStatus::VmStep);
+            assert!(steps < 1_000, "{steps} VM steps");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A folder added with `/` keeps it in the full path of its files. A document of another
+    /// project that uses one of them counts all the same, so a cleanup check says so.
+    #[test]
+    fn a_link_reaches_a_project_saved_with_either_slash() {
+        for slash in ["\\", "/"] {
+            let db = Db::open_memory().unwrap();
+            let dir = tempdir().unwrap();
+            let at = |path: &str| {
+                format!("{}/{path}", dir.path().display())
+                    .replace('\\', "/")
+                    .replace('/', slash)
+            };
+            let logo = ScannedFile {
+                absolute_path: at("brand/img/Logo.svg"),
+                ..scanned_fixture_for_path(dir.path(), "img/Logo.svg")
+            };
+            let readme = ScannedFile {
+                is_markdown: true,
+                body: Some("![Our logo](../../brand/img/logo.svg)".to_string()),
+                ..scanned_fixture_for_path(
+                    &dir.path().join("site").join("docs").join("readme.md"),
+                    "docs/readme.md",
+                )
+            };
+            db.load_scanned_root(&at("brand"), &[logo], None).unwrap();
+            let site = dir.path().join("site").to_string_lossy().to_string();
+            db.load_scanned_root(&site, &[readme], None).unwrap();
+            let brand = db.project_id_for_root_path(&at("brand")).unwrap().unwrap();
+            let site = db.project_id_for_root_path(&site).unwrap().unwrap();
+            let plan = db.operation_plan_build(brand, "Review & clean").unwrap();
+            let used_by = plan
+                .shared_assets
+                .iter()
+                .flat_map(|asset| &asset.referenced_by)
+                .map(|user| user.project_id)
+                .collect::<Vec<_>>();
+            assert_eq!(used_by, vec![site], "folder saved with {slash}");
+        }
+    }
+
+    #[test]
     fn markdown_local_links_create_relationship_edges() {
         let db = Db::open_memory().unwrap();
         let project = db
@@ -25044,51 +25927,288 @@ mod tests {
         .unwrap();
     }
 
-    /// Forgotten projects reads every project's newest change in one pass; it is
-    /// the same date the per-project query gives, and a project with no dated file has
-    /// none.
+    /// The files Include code may read: only code counts towards the limit, the smallest
+    /// project comes first, and a file marked private is left out whatever its name.
     #[test]
-    fn forgotten_projects_newest_change_in_one_pass_matches_each_project() {
+    fn code_search_files_are_code_from_the_smallest_project_first() {
         let db = Db::open_memory().unwrap();
         db.with_conn(|conn| {
-            for (id, path) in [(9_200_001_i64, "C:/a"), (9_200_002, "C:/b"), (9_200_003, "C:/c")] {
+            let mut id = 9_500_000_i64;
+            for (project, files) in [
+                (
+                    9_400_001_i64,
+                    &["a.png", "b.dat", "c.csv", "src/one.rs", "src/two.rs", "node_modules/x.js"][..],
+                ),
+                (9_400_002, &["z.bin", "private.py", "tool.py"][..]),
+            ] {
+                conn.execute(
+                    "INSERT INTO node(id, kind, path, name, attributes, first_seen_at, last_seen_at, present)
+                     VALUES(?1, 'project', ?2, 'p', '{\"source\":\"scan\"}', 't', 't', 1)",
+                    params![project, format!("C:/p{project}")],
+                )?;
+                for path in files {
+                    id += 1;
+                    conn.execute(
+                        "INSERT INTO node(id, kind, path, name, first_seen_at, last_seen_at, present)
+                         VALUES(?1, 'file', ?2, 'f', 't', 't', 1)",
+                        params![id, format!("C:/p{project}/{path}")],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO nav_item(project_id, node_id, path, display_name, item_kind, sort_key, is_sensitive)
+                         VALUES(?1, ?2, ?3, ?4, 'file', ?3, ?5)",
+                        params![project, id, path, display_name_for_path(path), *path == "private.py"],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let paths = |project, path_filter, name_filter, max| -> Vec<String> {
+            db.code_search_candidates(project, path_filter, name_filter, max)
+                .unwrap()
+                .into_iter()
+                .map(|file| file.path)
+                .collect()
+        };
+        assert_eq!(
+            paths(None, None, None, 10),
+            ["tool.py", "src/one.rs", "src/two.rs"]
+        );
+        assert_eq!(paths(None, None, None, 2), ["tool.py", "src/one.rs"]);
+        assert_eq!(paths(Some(9_400_001), None, None, 1), ["src/one.rs"]);
+        assert_eq!(paths(None, Some("SRC\\t"), None, 10), ["src/two.rs"]);
+        assert_eq!(paths(None, None, Some("ONE"), 10), ["src/one.rs"]);
+        // A folder's name isn't a file's name.
+        assert!(paths(None, None, Some("src"), 10).is_empty());
+    }
+
+    /// A chosen file type is applied before the search takes the largest repeating sizes:
+    /// two equal images are found however many larger files of other types repeat.
+    #[test]
+    fn duplicates_of_a_type_are_not_hidden_by_larger_files() {
+        let dir = tempdir().unwrap();
+        let db = Db::open_memory().unwrap();
+        for name in ["one.png", "two.png"] {
+            fs::write(dir.path().join(name), vec![7_u8; 2_048]).unwrap();
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO node(id, kind, path, name, attributes, first_seen_at, last_seen_at, present)
+                 VALUES(9600001, 'project', 'C:/p', 'p', '{\"source\":\"scan\"}', 't', 't', 1)",
+                [],
+            )?;
+            let mut id = 9_700_000_i64;
+            let mut add = |path: String, absolute: String, size: i64| -> DbResult<()> {
+                id += 1;
+                conn.execute(
+                    "INSERT INTO node(id, kind, path, name, size_apparent, first_seen_at, last_seen_at, present)
+                     VALUES(?1, 'file', ?2, 'f', ?3, 't', 't', 1)",
+                    params![id, absolute, size],
+                )?;
+                conn.execute(
+                    "INSERT INTO nav_item(project_id, node_id, path, display_name, item_kind, sort_key)
+                     VALUES(9600001, ?1, ?2, ?2, 'file', ?2)",
+                    params![id, path],
+                )?;
+                Ok(())
+            };
+            for size in 0..DUPLICATE_MAX_SIZES as i64 + 10 {
+                for copy in ["a", "b"] {
+                    let path = format!("{copy}{size}.dat");
+                    add(path.clone(), format!("Z:/not-there/{path}"), 1_000_000 + size)?;
+                }
+            }
+            for name in ["one.png", "two.png"] {
+                add(name.to_string(), dir.path().join(name).to_string_lossy().into_owned(), 2_048)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for project in [None, Some(9_600_001)] {
+            let found = db
+                .duplicate_candidates_filtered(Some(1_024), project, Some("image"), None, false, 25)
+                .unwrap();
+            assert_eq!(found.total, 1, "{project:?}");
+            let mut paths: Vec<_> = found.groups[0]
+                .members
+                .iter()
+                .map(|m| m.path.as_str())
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(paths, ["one.png", "two.png"]);
+        }
+    }
+
+    /// A type with few files is found by name when many files are that large, so a search
+    /// for a few small models doesn't pass every larger file first. It keeps the same
+    /// answer: skipped folders and files of a temporary look stay out.
+    #[test]
+    fn duplicates_of_a_rare_type_are_found_by_name() {
+        let dir = tempdir().unwrap();
+        for name in ["one.gguf", "two.gguf"] {
+            fs::write(dir.path().join(name), vec![7_u8; 2_048]).unwrap();
+        }
+        let db = Db::open_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO node(id, kind, path, name, attributes, first_seen_at, last_seen_at, present)
+                 VALUES(9600001, 'project', 'C:/p', 'p', '{{\"source\":\"scan\"}}', 't', 't', 1),
+                       (9600002, 'project', 'C:/look', 'look', '{{\"source\":\"scan\"}}', 't', 't', 1);
+                 INSERT INTO scan_root(path, enabled, adhoc) VALUES('C:/look', 1, 1);
+                 WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {DUPLICATE_RARE_TYPE_FILES})
+                 INSERT INTO node(id, kind, path, name, size_apparent, first_seen_at, last_seen_at, present)
+                 SELECT 9700000 + i, 'file', 'Z:/not-there/' || i, 'f', 100000 + i, 't', 't', 1 FROM n;
+                 INSERT INTO nav_item(project_id, node_id, path, display_name, item_kind, sort_key)
+                 SELECT 9600001, id, id || '.png', 'f', 'file', 'f' FROM node WHERE id >= 9700000;"
+            ))?;
+            for (id, project, path, file) in [
+                (9_800_001_i64, 9_600_001_i64, "one.gguf", "one.gguf"),
+                (9_800_002, 9_600_001, "two.gguf", "two.gguf"),
+                (9_800_003, 9_600_001, "node_modules/three.gguf", "three.gguf"),
+                (9_800_004, 9_600_002, "four.gguf", "four.gguf"),
+            ] {
+                conn.execute(
+                    "INSERT INTO node(id, kind, path, name, size_apparent, first_seen_at, last_seen_at, present)
+                     VALUES(?1, 'file', ?2, 'f', 2048, 't', 't', 1)",
+                    params![id, dir.path().join(file).to_string_lossy()],
+                )?;
+                conn.execute(
+                    "INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind, sort_key)
+                     VALUES(?1, ?2, ?1, ?3, 'f', 'file', 'f')",
+                    params![id, project, path],
+                )?;
+            }
+            let by_name = |kind, min_size| rows_of_a_rare_type(conn, kind, min_size);
+            assert_eq!(by_name("model", 1_024)?.as_deref(), Some("[9800001,9800002,9800004]"));
+            // Every type, a common type, and a size few files reach: by size.
+            assert_eq!(by_name("all", 1_024)?, None);
+            assert_eq!(by_name("image", 1_024)?, None);
+            assert_eq!(by_name("model", 120_000)?, None);
+            Ok(())
+        })
+        .unwrap();
+        let found = db
+            .duplicate_candidates_filtered(Some(1_024), None, Some("model"), None, false, 25)
+            .unwrap();
+        assert_eq!(found.total, 1);
+        let mut paths: Vec<_> = found.groups[0]
+            .members
+            .iter()
+            .map(|member| member.path.as_str())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["one.gguf", "two.gguf"]);
+    }
+
+    /// Files of one size, and files from the largest down, are read from an index: without
+    /// it File links and Possible duplicates read every file of every project.
+    #[test]
+    fn files_are_found_by_size_through_an_index() {
+        let db = Db::open_memory().unwrap();
+        db.run_startup_maintenance().unwrap();
+        db.with_conn(|conn| {
+            for sql in [
+                "SELECT ni.id FROM nav_item ni JOIN node n ON n.id = ni.node_id WHERE n.size_apparent IN (1, 2)",
+                "SELECT ni.id FROM node n CROSS JOIN nav_item ni ON ni.node_id = n.id
+                 WHERE n.size_apparent >= 1 ORDER BY n.size_apparent DESC",
+            ] {
+                let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let plan = collect_rows(stmt.query_map([], |row| row.get::<_, String>(3))?)?;
+                assert!(plan[0].contains("idx_node_size"), "{plan:?}");
+                assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{plan:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// File links opens an encrypted writer connection to rebuild links, not to read them.
+    #[test]
+    fn a_map_whose_links_are_ready_opens_no_writer() {
+        let dir = tempdir().unwrap();
+        let db = Db::open(dir.path().join("catalog.sqlite3")).unwrap();
+        let project_id = db.projects_list().unwrap()[0].id;
+        db.with_writer(|conn| {
+            invalidate_all_workflow_relationships(conn)?;
+            Ok(())
+        })
+        .unwrap();
+        let opens = || WRITER_OPENS.with(std::cell::Cell::get);
+        let before = opens();
+        let rebuilt = db.project_graph_map(project_id, 200).unwrap();
+        assert_eq!(opens(), before + 1, "the links had to be rebuilt");
+        let read = db.project_graph_map(project_id, 200).unwrap();
+        assert_eq!(opens(), before + 1, "links that are ready are only read");
+        assert_eq!(read.total_nodes, rebuilt.total_nodes);
+        assert_eq!(read.total_edges, rebuilt.total_edges);
+    }
+
+    /// "Not changed for six months" says for a project, and for a folder in one, what its
+    /// newest change date says, however the dates are stored and whatever the folder's name.
+    #[test]
+    fn not_changed_recently_agrees_with_the_newest_date() {
+        let db = Db::open_memory().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let (old, new) = (
+            (now - 2 * LOST_UNCHANGED_SECONDS).to_string(),
+            now.to_string(),
+        );
+        let edge = (now - LOST_UNCHANGED_SECONDS + 3_600).to_string();
+        let cases: Vec<(Vec<Option<&str>>, bool)> = vec![
+            (vec![Some(&old), None], true),
+            (vec![Some(&old), Some(&new)], false),
+            (vec![Some(&old), Some(&edge)], false),
+            (vec![Some("0")], false),
+            (vec![None], false),
+            (vec![], false),
+        ];
+        db.with_conn(|conn| {
+            let mut id = 9_300_000_i64;
+            for (case, (dates, expected)) in cases.iter().enumerate() {
+                let project = 9_200_001 + case as i64;
+                let folder = format!("a_b{case}");
                 conn.execute(
                     "INSERT INTO node(id, kind, path, name, first_seen_at, last_seen_at, present)
                      VALUES(?1, 'project', ?2, 'p', 't', 't', 1)",
-                    params![id, path],
+                    params![project, format!("C:/p{case}")],
                 )?;
-            }
-            let mut node_id = 9_300_000_i64;
-            for (project, mtimes) in [
-                (9_200_001_i64, vec![Some("1700000000"), Some("1600000000"), None]),
-                (9_200_002, vec![None, None]),
-                (9_200_003, vec![]),
-            ] {
-                for mtime in mtimes {
-                    node_id += 1;
+                let mut add = |path: String, date: Option<&str>| -> DbResult<()> {
+                    id += 1;
                     conn.execute(
                         "INSERT INTO node(id, kind, path, name, first_seen_at, last_seen_at, present, mtime)
                          VALUES(?1, 'file', ?2, 'f', 't', 't', 1, ?3)",
-                        params![node_id, format!("C:/x/{node_id}"), mtime],
+                        params![id, format!("C:/p{case}/{path}"), date],
                     )?;
                     conn.execute(
                         "INSERT INTO nav_item(project_id, node_id, path, display_name, item_kind, sort_key)
                          VALUES(?1, ?2, ?3, 'f', 'file', ?3)",
-                        params![project, node_id, format!("f{node_id}")],
+                        params![project, id, path],
                     )?;
+                    Ok(())
+                };
+                for (index, date) in dates.iter().enumerate() {
+                    add(format!("{folder}/sub/{index}"), *date)?;
                 }
-            }
-            let newest = newest_change_by_project(conn)?;
-            for project in [9_200_001_i64, 9_200_002, 9_200_003] {
-                let each: Option<i64> = conn.query_row(
-                    "SELECT MAX(CAST(n.mtime AS INTEGER)) FROM nav_item ni
-                     JOIN node n ON n.id = ni.node_id WHERE ni.project_id = ?1",
-                    params![project],
-                    |row| row.get(0),
+                let has = |signal: &str, prefix: Option<&str>| -> DbResult<bool> {
+                    Ok(lost_project_signals(conn, project, prefix, "p", "p")?
+                        .iter()
+                        .any(|found| found == signal))
+                };
+                let unchanged = "not_changed_recently";
+                assert_eq!(has(unchanged, None)?, *expected, "project {case}");
+                assert_eq!(has(unchanged, Some(&folder))?, *expected, "folder {case}");
+                // Neighbours whose names sort around the folder's don't count as in it.
+                for name in [format!("{folder}-x/f"), format!("{folder}0/f"), format!("axb{case}/f")] {
+                    add(name, Some(&new))?;
+                }
+                conn.execute(
+                    "UPDATE nav_item SET is_context = 1 WHERE project_id = ?1 AND path NOT LIKE '%/sub/%'",
+                    [project],
                 )?;
-                assert_eq!(newest.get(&project).copied(), each, "project {project}");
+                assert_eq!(has(unchanged, Some(&folder))?, *expected, "neighbours {case}");
+                assert!(has("no_context", Some(&folder))?, "neighbours' docs {case}");
+                assert!(!has("no_context", None)?, "project docs {case}");
             }
-            assert_eq!(newest.get(&9_200_001), Some(&1_700_000_000));
             Ok(())
         })
         .unwrap();
@@ -25132,13 +26252,437 @@ mod tests {
         db.store_review_evidence(project_id, "C:/sessions/a.jsonl", Some(8), &change_set)
             .unwrap();
         assert_eq!(opens(), before + 2);
-        assert_eq!(db.project_review_ledger(project_id, 10).unwrap().len(), 2);
+        assert_eq!(saved_copies(&db, project_id).len(), 2);
     }
 
-    /// The Overview's six row counts in one pass say exactly what the six
-    /// separate counts said, with and without the demo projects.
+    /// More files than are held at once: the largest still come first, and all are counted.
     #[test]
-    fn overview_counts_in_one_pass_match_the_separate_counts() {
+    fn the_largest_unlinked_files_are_found_among_very_many() {
+        let db = Db::open_memory().unwrap();
+        let files = 12_000_i64;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO node(id, kind, path, name, attributes, first_seen_at, last_seen_at, present)
+                 VALUES(9800000, 'project', 'C:/many', 'many', '{\"source\":\"scan\"}', 't', 't', 1)",
+                [],
+            )?;
+            // The larger a file, the later its name: read in path order, the largest is last.
+            conn.execute(
+                "WITH RECURSIVE each(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM each WHERE n < ?1)
+                 INSERT INTO node(id, kind, path, name, size_allocated, first_seen_at, last_seen_at, present)
+                 SELECT 9800000 + n, 'file', printf('C:/many/%06d.mp4', n), 'f', n, 't', 't', 1 FROM each",
+                [files],
+            )?;
+            conn.execute(
+                "INSERT INTO nav_item(project_id, node_id, path, display_name, item_kind, sort_key)
+                 SELECT 9800000, id, substr(path, 9), substr(path, 9), 'file', path
+                 FROM node WHERE id > 9800000",
+                [],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO relationship_index_state(project_id, family, schema_version, state)
+                 VALUES(9800000, 'markdown', ?1, 'ready'), (9800000, 'workflow', ?1, 'ready')",
+                [RELATIONSHIP_SCHEMA_VERSION],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO setting(key, value) VALUES (?1, 'complete')",
+                [MARKDOWN_HTML_LINKS_SETTING],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let found = db
+            .orphan_asset_candidates(OrphanAssetSearchOptions {
+                min_size_bytes: None,
+                project_id: Some(9_800_000),
+                asset_kind: None,
+                min_confidence: None,
+                include_partial: true,
+                include_fixture_projects: false,
+                limit: 3,
+                largest_first: true,
+            })
+            .unwrap();
+        assert_eq!(found.total, files);
+        let paths: Vec<&str> = found
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect();
+        assert_eq!(paths, ["012000.mp4", "011999.mp4", "011998.mp4"]);
+    }
+
+    fn evidence(source_ref: &str, parsed_records: u64) -> SessionChangeSet {
+        SessionChangeSet {
+            path: source_ref.to_string(),
+            source_kind: "Claude Code".to_string(),
+            coverage: hangar_core::SessionChangeCoverage {
+                level: "none".to_string(),
+                label: "No edits".to_string(),
+                note: String::new(),
+            },
+            files: Vec::new(),
+            edit_count: 0,
+            added_lines: 0,
+            removed_lines: 0,
+            redacted_count: 0,
+            parsed_records,
+            omitted_records: 0,
+        }
+    }
+
+    fn saved_copies(db: &Db, project_id: i64) -> Vec<(i64, String)> {
+        db.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source_ref FROM change_ledger WHERE project_id = ?1 ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map([project_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+    }
+
+    fn recorded_edit(path: &str, new_text: &str) -> hangar_core::SessionFileChange {
+        let line = |kind: &str, content: &str| hangar_core::SessionDiffLine {
+            kind: kind.to_string(),
+            content: content.to_string(),
+            old_line: None,
+            new_line: None,
+        };
+        hangar_core::SessionFileChange {
+            path: path.to_string(),
+            edits: vec![hangar_core::SessionChangeEdit {
+                source: "Edit".to_string(),
+                summary: "Edited a file".to_string(),
+                provenance: None,
+                confidence: Some("observed".to_string()),
+                reality: None,
+                request: Some("Change the greeting".to_string()),
+                hunks: vec![hangar_core::SessionDiffHunk {
+                    header: "@@".to_string(),
+                    old_start: None,
+                    new_start: None,
+                    lines: vec![line("removed", "hello"), line("added", new_text)],
+                }],
+                added_lines: 1,
+                removed_lines: 1,
+            }],
+            added_lines: 1,
+            removed_lines: 1,
+            reality: None,
+            had_other_names: false,
+        }
+    }
+
+    fn with_edits(source_ref: &str, edits: &[(&str, &str)]) -> SessionChangeSet {
+        let mut set = evidence(source_ref, edits.len() as u64);
+        set.files = edits
+            .iter()
+            .map(|(path, text)| recorded_edit(path, text))
+            .collect();
+        set.edit_count = edits.len() as u64;
+        set
+    }
+
+    /// A conversation that grew is saved whole again. Its older copy adds nothing, so it isn't
+    /// shown or counted again; a copy with anything the newer ones lack stays.
+    #[test]
+    fn an_older_copy_that_says_nothing_more_is_left_out() {
+        let db = Db::open_memory().unwrap();
+        let project_id = db.projects_list().unwrap()[0].id;
+        let save = |source: &str, at: i64, set: &SessionChangeSet| {
+            db.store_review_evidence(project_id, source, Some(at), set)
+                .unwrap()
+        };
+        let shown = |limit: usize| {
+            db.project_review_ledger(project_id, limit)
+                .unwrap()
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>()
+        };
+        // Grown: how the file looked at the time differs, the recorded edit doesn't.
+        let mut first = with_edits("grown", &[("a.md", "hi")]);
+        first.files[0].edits[0].reality = Some(hangar_core::SessionFileReality {
+            status: "applied".to_string(),
+            label: "Still in the file".to_string(),
+            note: String::new(),
+            observed_ms: None,
+        });
+        let grown = with_edits("grown", &[("a.md", "hi"), ("b.md", "hi")]);
+        save("grown", 1, &first);
+        let grown_id = save("grown", 2, &grown);
+        assert_eq!(shown(100), [grown_id]);
+        let entry = db.project_review_ledger(project_id, 100).unwrap().remove(0);
+        assert_eq!(entry.change_set, grown);
+
+        // Rewritten: the older copy holds an edit the newer one lacks.
+        let old_id = save("rewritten", 3, &with_edits("rewritten", &[("a.md", "one")]));
+        let new_id = save("rewritten", 4, &with_edits("rewritten", &[("a.md", "two")]));
+        assert_eq!(shown(100), [new_id, old_id, grown_id]);
+        // The same edit twice says more than once.
+        let twice = [("a.md", "hi"), ("a.md", "hi")];
+        let twice_id = save("twice", 5, &with_edits("twice", &twice));
+        let once_id = save("twice", 6, &with_edits("twice", &twice[..1]));
+        assert_eq!(shown(2), [once_id, twice_id]);
+        // A file listed without edits, and one that had another name then, are kept too.
+        let mut listed = with_edits("listed", &[("a.md", "hi")]);
+        listed.files[0].had_other_names = true;
+        let mut untracked = with_edits("listed", &[("new.md", "")]);
+        untracked.files[0].edits.clear();
+        let listed_id = save("listed", 7, &listed);
+        let untracked_id = save("listed", 8, &untracked);
+        let last_id = save("listed", 9, &with_edits("listed", &[("a.md", "hi")]));
+        assert_eq!(shown(3), [last_id, untracked_id, listed_id]);
+        // Another source with the same edits is another source.
+        let other_id = save("other", 10, &grown);
+        assert_eq!(shown(2), [other_id, last_id]);
+        // What is left out doesn't use up the limit.
+        for at in 11..20 {
+            save("busy", at, &with_edits("busy", &[("a.md", "hi")]));
+        }
+        assert_eq!(shown(2)[1], other_id);
+    }
+
+    /// Leaving a copy out of the list never leaves it out of the safety check.
+    #[test]
+    fn a_changed_older_copy_still_hides_the_saved_reviews() {
+        let db = Db::open_memory().unwrap();
+        let project_id = db.projects_list().unwrap()[0].id;
+        let older = with_edits("grown", &[("a.md", "hi")]);
+        let id = db
+            .store_review_evidence(project_id, "grown", Some(1), &older)
+            .unwrap();
+        db.store_review_evidence(project_id, "grown", Some(2), &older)
+            .unwrap();
+        assert_eq!(db.project_review_ledger(project_id, 1).unwrap().len(), 1);
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE change_ledger SET change_set_json = replace(change_set_json, 'hi', 'ho')
+                 WHERE id = ?1",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(db
+            .project_review_ledger(project_id, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("failed its safety check"));
+    }
+
+    /// Two readings of one project can save at the same moment (the screen, a second window, an
+    /// AI app). Each copy must link to the one before it: a single wrong link hides every
+    /// saved review of the project.
+    #[test]
+    fn saving_from_two_places_at_once_keeps_every_saved_review() {
+        let dir = tempdir().unwrap();
+        let db = Db::open(dir.path().join("catalog.sqlite3")).unwrap();
+        let project_id = db.projects_list().unwrap()[0].id;
+        let rounds = 12;
+        for round in 0..rounds {
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let one = evidence("C:/sessions/one.jsonl", round);
+                    barrier.wait();
+                    db.store_review_evidence(project_id, &one.path, Some(round as i64), &one)
+                        .unwrap();
+                });
+                scope.spawn(|| {
+                    let two = evidence("C:/sessions/two.jsonl", round);
+                    barrier.wait();
+                    for saved in db.store_review_evidence_all(
+                        project_id,
+                        &[ReviewEvidence {
+                            source_ref: &two.path,
+                            source_modified_ms: Some(round as i64),
+                            change_set: &two,
+                            always_now: false,
+                        }],
+                    ) {
+                        saved.unwrap();
+                    }
+                });
+            });
+            db.project_review_ledger(project_id, 100)
+                .unwrap_or_else(|error| panic!("round {round}: {error}"));
+        }
+        assert_eq!(saved_copies(&db, project_id).len(), 2 * rounds as usize);
+    }
+
+    /// A reading of many conversations saves the new ones with one encrypted writer, and one
+    /// that is over the size limit doesn't stop the others.
+    #[test]
+    fn many_sources_are_saved_with_one_writer() {
+        let dir = tempdir().unwrap();
+        let db = Db::open(dir.path().join("catalog.sqlite3")).unwrap();
+        let project_id = db.projects_list().unwrap()[0].id;
+        let mut sets = (0..30)
+            .map(|index| evidence(&format!("C:/sessions/{index}.jsonl"), index))
+            .collect::<Vec<_>>();
+        sets[7].coverage.note = "x".repeat(REVIEW_LEDGER_MAX_JSON_BYTES + 1);
+        let sources = sets
+            .iter()
+            .map(|set| ReviewEvidence {
+                source_ref: &set.path,
+                source_modified_ms: Some(5),
+                change_set: set,
+                always_now: false,
+            })
+            .collect::<Vec<_>>();
+        let opens = || WRITER_OPENS.with(std::cell::Cell::get);
+        let before = opens();
+        let first = db.store_review_evidence_all(project_id, &sources);
+        assert_eq!(opens(), before + 1);
+        for (index, saved) in first.iter().enumerate() {
+            assert_eq!(saved.is_ok(), index != 7, "source {index}");
+        }
+        let copies = saved_copies(&db, project_id);
+        assert_eq!(copies.len(), 29);
+        assert!(copies.iter().all(|(_, source)| *source != sets[7].path));
+        assert_eq!(db.project_review_ledger(project_id, 100).unwrap().len(), 29);
+
+        // Saved already: the same answers without a writer.
+        let again = db.store_review_evidence_all(project_id, &sources);
+        assert_eq!(opens(), before + 1);
+        for (first, again) in first.iter().zip(&again) {
+            assert_eq!(first.as_ref().ok(), again.as_ref().ok());
+        }
+    }
+
+    /// When one source makes the shared transaction fail, the others are still saved.
+    #[test]
+    fn one_source_that_cannot_be_written_does_not_lose_the_others() {
+        let db = Db::open_memory().unwrap();
+        let project_id = db.projects_list().unwrap()[0].id;
+        db.with_writer(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_one BEFORE INSERT ON change_ledger
+                 WHEN NEW.source_ref = 'refused'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let sets = ["a", "refused", "b"].map(|source| evidence(source, 1));
+        let saved = db.store_review_evidence_all(
+            project_id,
+            &sets
+                .iter()
+                .map(|set| ReviewEvidence {
+                    source_ref: &set.path,
+                    source_modified_ms: Some(1),
+                    change_set: set,
+                    always_now: false,
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            saved.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert_eq!(
+            saved_copies(&db, project_id)
+                .into_iter()
+                .map(|(_, source)| source)
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        db.project_review_ledger(project_id, 100).unwrap();
+    }
+
+    /// Git has no time of its own, so every opening asks to save it "now". The same state is
+    /// saved once; a changed one, and one that came back, are saved again.
+    #[test]
+    fn the_same_git_state_is_saved_once() {
+        let db = Db::open_memory().unwrap();
+        let project_id = db.projects_list().unwrap()[0].id;
+        let save = |observed_ms: i64, set: &SessionChangeSet| {
+            db.store_review_evidence_all(
+                project_id,
+                &[ReviewEvidence {
+                    source_ref: "git:C:/work/notes",
+                    source_modified_ms: Some(observed_ms),
+                    change_set: set,
+                    always_now: true,
+                }],
+            )
+            .remove(0)
+            .unwrap()
+        };
+        let clean = evidence("git:C:/work/notes", 0);
+        let changed = evidence("git:C:/work/notes", 1);
+        let first = save(10, &clean);
+        assert_eq!(save(20, &clean), first);
+        assert_eq!(saved_copies(&db, project_id).len(), 1);
+        let second = save(30, &changed);
+        assert_ne!(second, first);
+        let third = save(40, &clean);
+        assert_ne!(third, first);
+        assert_eq!(saved_copies(&db, project_id).len(), 3);
+        db.project_review_ledger(project_id, 100).unwrap();
+
+        // Unchanged for a long time, it is saved again with today's date: the old copy would
+        // go for its age as soon as something changes.
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE change_ledger SET observed_at = datetime('now', '-60 days') WHERE id = ?1",
+                [third],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let again = save(50, &clean);
+        assert_ne!(again, third);
+        assert_eq!(save(60, &clean), again);
+    }
+
+    /// Saving many at once still lets go of what is older than the limit.
+    #[test]
+    fn saving_many_at_once_removes_what_is_too_old() {
+        let db = Db::open_memory().unwrap();
+        let project_id = db.projects_list().unwrap()[0].id;
+        let old = evidence("old", 1);
+        let id = db
+            .store_review_evidence(project_id, "old", Some(1), &old)
+            .unwrap();
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE change_ledger SET observed_at = datetime('now', ?2) WHERE id = ?1",
+                params![id, format!("-{} days", REVIEW_LEDGER_MAX_AGE_DAYS + 1)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let new = evidence("new", 1);
+        db.store_review_evidence_all(
+            project_id,
+            &[ReviewEvidence {
+                source_ref: "new",
+                source_modified_ms: Some(2),
+                change_set: &new,
+                always_now: false,
+            }],
+        )
+        .remove(0)
+        .unwrap();
+        assert_eq!(
+            saved_copies(&db, project_id)
+                .into_iter()
+                .map(|(_, source)| source)
+                .collect::<Vec<_>>(),
+            ["new"]
+        );
+    }
+
+    /// The Overview's row counts, taken from indexes, say exactly what counting each
+    /// question row by row says, with and without the demo projects.
+    #[test]
+    fn overview_counts_match_the_row_by_row_counts() {
         const VISIBLE: &str = "(?1 = 1 OR COALESCE(json_extract(p.attributes, '$.source'), 'fixture') <> 'fixture')
              AND NOT EXISTS (SELECT 1 FROM scan_root sr_adhoc WHERE sr_adhoc.path = p.path AND sr_adhoc.adhoc = 1)";
         let separate = [
@@ -25186,6 +26730,17 @@ mod tests {
                 }
             }
             drop(nav);
+            // One project's node is in the text index, for its files and folders alike; so is
+            // a document of another project that no row lists. A folder whose size is only
+            // partly known was still read completely.
+            for project in [9_100_001_i64, 9_100_003] {
+                conn.execute(
+                    "INSERT INTO document_index(node_id, project_id, indexed_at)
+                     VALUES(9100001, ?1, 't')",
+                    params![project],
+                )?;
+            }
+            conn.execute("UPDATE nav_item SET aggregate_bytes_partial = 1 WHERE path = 'f1'", [])?;
             for include in [0_i64, 1] {
                 let one: Vec<i64> = conn.query_row(DASHBOARD_ITEM_COUNTS_SQL, params![include], |row| {
                     (0..6).map(|i| row.get::<_, i64>(i)).collect()
@@ -25207,6 +26762,24 @@ mod tests {
                 assert_eq!(one, each, "include demo projects: {include}");
                 assert!(each.iter().all(|count| *count > 0), "{each:?}");
             }
+
+            // The tracked files are all files less every kind that isn't.
+            let before = count_i64(conn, TRACKED_FILES_SQL)?;
+            for (path, present, mtime, size) in [
+                (Some("kept.txt"), 1, Some("t"), Some(1)),
+                (Some("gone.txt"), 0, Some("t"), Some(1)),
+                (Some("undated.txt"), 1, None, Some(1)),
+                (Some("unsized.txt"), 1, Some("t"), None),
+                (Some("fixture://example/a.txt"), 1, Some("t"), Some(1)),
+                (None, 1, Some("t"), Some(1)),
+            ] {
+                conn.execute(
+                    "INSERT INTO node(kind, path, name, first_seen_at, last_seen_at, present, mtime, size_apparent)
+                     VALUES('file', ?1, 'f', 't', 't', ?2, ?3, ?4)",
+                    params![path, present, mtime, size],
+                )?;
+            }
+            assert_eq!(count_i64(conn, TRACKED_FILES_SQL)?, before + 1);
             Ok(())
         })
         .unwrap();
@@ -25448,6 +27021,7 @@ mod tests {
                 include_partial: true,
                 include_fixture_projects: true,
                 limit: 50,
+                largest_first: false,
             })
             .unwrap();
         assert!(listed.candidates.is_empty(), "{listed:?}");
@@ -27102,6 +28676,51 @@ mod tests {
         assert_eq!(persisted_duplicate_issues, 0);
     }
 
+    /// Asked again with nothing changed, File links gives the same links in the same order.
+    #[test]
+    fn graph_map_lists_duplicate_models_in_one_stable_order() {
+        let root = tempdir().unwrap();
+        let mut files = Vec::new();
+        for pair in 0..8_u8 {
+            let mut bytes = safetensors_fixture_bytes(
+                br#"{"weight":{"dtype":"F16","shape":[1024],"data_offsets":[0,2048]}}"#,
+            );
+            bytes.extend_from_slice(&[pair; 2048]);
+            for folder in ["a", "b"] {
+                let relative = format!("models/{folder}/model-{pair}.safetensors");
+                let path = root.path().join(&relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, &bytes).unwrap();
+                let mut file = scanned_fixture_for_path(&path, &relative);
+                file.identity = Some(file_identity(bytes.len() as u64, None, None, None));
+                files.push(file);
+            }
+        }
+        let db = Db::open_memory().unwrap();
+        db.load_scanned_root(root.path().to_str().unwrap(), &files, None)
+            .unwrap();
+        let project = db
+            .projects_list()
+            .unwrap()
+            .into_iter()
+            .find(|project| project.path == root.path().to_string_lossy())
+            .unwrap();
+
+        let answers = (0..10)
+            .map(|_| {
+                let map = db.project_graph_map(project.id, 100).unwrap();
+                let pairs = map
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.kind == "duplicate_model_candidate")
+                    .count();
+                assert_eq!(pairs, 8);
+                serde_json::to_string(&map).unwrap()
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(answers.len(), 1, "the order changed between calls");
+    }
+
     #[test]
     fn graph_map_excludes_cloud_placeholder_models_from_duplicate_hashing() {
         // A dehydrated OneDrive/Dropbox model has is_reparse=0 but
@@ -27239,6 +28858,7 @@ mod tests {
             include_partial: false,
             include_fixture_projects: false,
             limit: 1,
+            largest_first: false,
         };
         let cancel = Arc::new(AtomicBool::new(true));
         assert_eq!(
@@ -27565,6 +29185,7 @@ mod tests {
                 include_partial: partial,
                 include_fixture_projects: false,
                 limit,
+                largest_first: false,
             };
             let expected = db
                 .with_conn(|conn| Ok(reference_orphan_search(conn, &options(0))))
@@ -27599,6 +29220,25 @@ mod tests {
                 expected.first().map(|row| row.0),
                 "{label}"
             );
+            // The largest first: the same files, however few of them are asked for.
+            let mut by_size = found.candidates;
+            by_size.sort_by(|a, b| {
+                b.physical_bytes
+                    .cmp(&a.physical_bytes)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            for limit in [1, 3, 5_000] {
+                let options = OrphanAssetSearchOptions {
+                    largest_first: true,
+                    ..options(limit)
+                };
+                let largest = db
+                    .with_conn(|conn| load_orphan_asset_candidates(conn, &options, None))
+                    .unwrap();
+                assert_eq!(largest.total, expected.len() as i64, "{label}");
+                let shown = by_size.len().min(limit);
+                assert_eq!(largest.candidates, by_size[..shown], "{label}");
+            }
             rows.into_iter()
                 .map(|(_, project_id, path)| (project_id, path))
                 .collect::<Vec<_>>()
@@ -27724,6 +29364,7 @@ mod tests {
                 include_partial: false,
                 include_fixture_projects: false,
                 limit: 50,
+                largest_first: false,
             };
             let window = db
                 .orphan_asset_candidates_interruptible(
@@ -27936,6 +29577,7 @@ mod tests {
                 include_partial: false,
                 include_fixture_projects: false,
                 limit: 20,
+                largest_first: false,
             })
             .unwrap()
             .candidates
@@ -28032,6 +29674,7 @@ mod tests {
                 include_partial: false,
                 include_fixture_projects: false,
                 limit: 20,
+                largest_first: false,
             })
             .unwrap();
         assert!(hidden_assets.candidates.is_empty());
@@ -28044,6 +29687,7 @@ mod tests {
                 include_partial: false,
                 include_fixture_projects: true,
                 limit: 20,
+                largest_first: false,
             })
             .unwrap();
         assert!(assets
@@ -29340,6 +30984,166 @@ mod tests {
                 |row| row.get::<_, String>(0),
             )?;
             assert!(recovered_links.contains("README.md"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The indexes that only make reading faster never stop a list from opening: they are
+    /// built by the startup pass, and a list without them still answers.
+    #[test]
+    fn a_list_opens_and_answers_without_the_faster_reading_indexes() {
+        let names = [
+            "idx_node_size",
+            "idx_node_untracked_file",
+            "idx_nav_marked_row",
+        ];
+        let db = Db::open_memory().unwrap();
+        let there = |db: &Db| -> i64 {
+            db.with_conn(|conn| {
+                let mut found = 0;
+                for name in names {
+                    found += conn.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        [name],
+                        |row| row.get::<_, i64>(0),
+                    )?;
+                }
+                Ok(found)
+            })
+            .unwrap()
+        };
+        assert_eq!(there(&db), 0);
+        let before = db.dashboard_summary().unwrap();
+        db.run_startup_maintenance().unwrap();
+        assert_eq!(there(&db), 3);
+        assert_eq!(db.dashboard_summary().unwrap(), before);
+    }
+
+    /// Links an older version left unresolved out of their project are worked out again at the
+    /// first start after the update, and only then.
+    #[test]
+    fn links_out_of_a_project_are_worked_out_again_once() {
+        let db = Db::open_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                r"INSERT INTO node(id, kind, path, name, first_seen_at, last_seen_at) VALUES
+                    (7200001, 'project', 'C:\work\app', 'app', 't', 't'),
+                    (7200002, 'project', 'C:\work\other', 'other', 't', 't'),
+                    (7200010, 'file', 'C:\work\app\README.md', 'README.md', 't', 't'),
+                    (7200020, 'file', 'C:\work\other\README.md', 'README.md', 't', 't');
+                  INSERT INTO nav_item(id, project_id, node_id, path, display_name, item_kind, sort_key) VALUES
+                    (7200100, 7200001, 7200010, 'README.md', 'README.md', 'file', ''),
+                    (7200200, 7200002, 7200020, 'README.md', 'README.md', 'file', '');
+                  INSERT INTO relationship_issue(source_nav_id, kind, confidence, target) VALUES
+                    (7200100, 'unresolved_markdown_link', 'high', '../other/logo.svg'),
+                    (7200200, 'unresolved_markdown_link', 'high', 'missing.md');",
+            )?;
+            for project in [7_200_001, 7_200_002] {
+                set_relationship_family_state(conn, project, RELATIONSHIP_FAMILY_MARKDOWN, "ready", None, None)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ready = |db: &Db| {
+            db.with_conn(|conn| {
+                Ok([7_200_001, 7_200_002].map(|project| {
+                    relationship_family_ready(conn, project, RELATIONSHIP_FAMILY_MARKDOWN).unwrap()
+                }))
+            })
+            .unwrap()
+        };
+        assert_eq!(ready(&db), [true, true]);
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM setting WHERE key = ?1",
+                [RELINKED_ACROSS_PROJECTS_SETTING],
+            )?;
+            relink_links_that_leave_their_project_once(conn)
+        })
+        .unwrap();
+        assert_eq!(ready(&db), [false, true]);
+        db.with_conn(|conn| {
+            set_relationship_family_state(
+                conn,
+                7_200_001,
+                RELATIONSHIP_FAMILY_MARKDOWN,
+                "ready",
+                None,
+                None,
+            )?;
+            relink_links_that_leave_their_project_once(conn)
+        })
+        .unwrap();
+        assert_eq!(ready(&db), [true, true]);
+    }
+
+    /// The Overview's numbers never read every file of a large catalogue.
+    #[test]
+    fn the_overview_counts_come_from_indexes() {
+        let db = Db::open_memory().unwrap();
+        db.run_startup_maintenance().unwrap();
+        db.with_conn(|conn| {
+            for sql in [DASHBOARD_ITEM_COUNTS_SQL, TRACKED_FILES_SQL] {
+                let plan = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                    .query_map(params_from_iter(sql.contains("?1").then_some(1)), |row| {
+                        row.get::<_, String>(3)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert!(
+                    plan.iter().all(|step| !step.starts_with("SCAN nav_item")
+                        && !step.starts_with("SCAN ni")
+                        && !step.starts_with("SCAN node")),
+                    "{plan:#?}"
+                );
+                let small = if sql.contains("?1") {
+                    "idx_nav_marked_row"
+                } else {
+                    "idx_node_untracked_file"
+                };
+                assert!(plan.iter().any(|step| step.contains(small)), "{plan:#?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The start check reads the text table directly and still sees every way a document can
+    /// have lost its text: no row id, a row that is gone, a row of a document of another
+    /// project, a row of another document of its own project.
+    #[test]
+    fn the_start_check_sees_every_lost_document_text() {
+        let dir = tempdir().unwrap();
+        let db = Db::open(dir.path().join("catalog.sqlite3")).unwrap();
+        let root = dir.path().join("two-documents");
+        let files = ["ONE.md", "TWO.md"].map(|name| {
+            let mut file = scanned_fixture_for_path(&root.join(name), name);
+            file.is_markdown = true;
+            file.is_context = true;
+            file.body = Some(format!("text of {name}"));
+            file
+        });
+        db.load_scanned_root(&root.to_string_lossy(), &files, None)
+            .unwrap();
+        db.with_writer(|conn| {
+            for fault in [
+                "UPDATE document_index SET fts_rowid = NULL WHERE fts_rowid = (SELECT MAX(fts_rowid) FROM document_index)",
+                "DELETE FROM document_fts WHERE rowid = (SELECT MAX(fts_rowid) FROM document_index)",
+                "UPDATE document_index SET fts_rowid = (SELECT MIN(fts_rowid) + MAX(fts_rowid) FROM document_index) - fts_rowid
+                  WHERE fts_rowid IN (SELECT MIN(fts_rowid) FROM document_index UNION SELECT MAX(fts_rowid) FROM document_index)",
+                "UPDATE document_index SET fts_rowid = (SELECT 2 * MAX(fts_rowid) - 1 FROM document_index) - fts_rowid
+                  WHERE fts_rowid >= (SELECT MAX(fts_rowid) - 1 FROM document_index)",
+            ] {
+                let ask = |conn: &Connection| {
+                    conn.query_row(DOCUMENT_TEXT_LOST_SQL, [], |row| row.get::<_, bool>(0))
+                };
+                assert!(!ask(conn)?, "healthy before: {fault}");
+                let transaction = conn.transaction()?;
+                assert!(transaction.execute(fault, [])? > 0, "{fault}");
+                assert!(ask(&transaction)?, "not seen: {fault}");
+                transaction.rollback()?;
+            }
             Ok(())
         })
         .unwrap();
@@ -35933,6 +37737,7 @@ mod temporary_look_tests {
                 include_partial: true,
                 include_fixture_projects: true,
                 limit: 50,
+                largest_first: false,
             })
             .unwrap();
         assert!(
@@ -35965,6 +37770,7 @@ mod temporary_look_tests {
                 include_partial: true,
                 include_fixture_projects: true,
                 limit: 50,
+                largest_first: false,
             })
             .unwrap();
         assert!(
