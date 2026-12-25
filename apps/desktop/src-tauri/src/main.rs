@@ -1244,23 +1244,22 @@ async fn session_preview(
             guard.verify()?;
             return hangar_api::session_preview_window(path, false, None, false);
         }
-        // Validate that this exact path belongs to the backend's allow-listed
-        // session inventory before showing any native question for it.
-        let _bounded = hangar_api::session_preview_window(path.clone(), false, None, false)?;
-        // The file is pinned until the text is read. It isn't hashed whole: one conversation can
-        // live in an app's database of several gigabytes.
+        // Read before asking, and only what was read then is shown: the app that owns the file
+        // may write to it while the question is open, and the person hasn't said yes to that. A
+        // path outside the AI apps' own stores is refused here, before any question. The file
+        // isn't hashed whole: one conversation can live in a database of several gigabytes.
+        let preview = hangar_api::session_preview_window(path, reveal, max_bytes, load_full)?;
+        guard.verify()?;
         if !native_destructive_confirmation::confirm_session_content_reveal(
             guard.facts(),
             reveal,
-            max_bytes,
             load_full,
         )? {
             return Err(
                 "Cancelled in Windows. The session transcript was not revealed.".to_string(),
             );
         }
-        guard.verify()?;
-        hangar_api::session_preview_window(path, reveal, max_bytes, load_full)
+        Ok(preview)
     })
     .await
 }
@@ -7956,8 +7955,8 @@ mod restart_order_tests {
 #[cfg(test)]
 mod native_window_tests {
     /// A conversation can be shown whole whatever the size of the file it is in: one database
-    /// can hold every conversation of an app. The person's yes is about the pinned file, which
-    /// is checked again after the answer and before the text is read.
+    /// can hold every conversation of an app. The person's yes is about what was there when
+    /// Windows asked: the text is read before the question, and nothing is read after it.
     #[test]
     fn showing_a_conversation_never_reads_its_whole_file_before_asking() {
         let source = include_str!("main.rs");
@@ -7967,14 +7966,15 @@ mod native_window_tests {
             .and_then(|rest| rest.split("\n}\n").next())
             .expect("session_preview is defined");
         assert!(!body.contains("blake3"), "{body}");
-        let (_, answered) = body
+        let (asked, answered) = body
             .split_once("confirm_session_content_reveal(")
             .expect("session_preview asks the person");
-        let (unchecked, checked) = answered
-            .split_once("guard.verify()?;")
-            .expect("the file is checked after the answer");
-        assert!(!unchecked.contains("session_preview_window("), "{body}");
-        assert!(checked.contains("session_preview_window(path, reveal, max_bytes, load_full)"));
+        let (_, read) = asked
+            .split_once("let preview = hangar_api::session_preview_window(path, reveal, max_bytes, load_full)?;")
+            .expect("what is shown is read before the question");
+        assert!(read.contains("guard.verify()?;"), "{body}");
+        assert!(!answered.contains("session_preview_window("), "{body}");
+        assert!(answered.contains("Ok(preview)"), "{body}");
     }
 
     /// Every Windows question and window of the desktop opens through

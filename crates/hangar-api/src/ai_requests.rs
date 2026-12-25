@@ -2590,6 +2590,15 @@ mod tests {
             json!({ "projectId": project + 1 })
         )
         .is_err());
+        // A conversation that spans projects names only the app's own, not even by number.
+        let seen = app_action(&setup, "sessions_visible", json!({})).unwrap();
+        let named: Vec<&Value> = seen["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|session| &session["linkedRegisteredProjectIds"])
+            .collect();
+        assert_eq!(named, [&json!([project]), &json!([]), &json!([project])]);
     }
 
     /// A list cut short for an app says how many there are in all, not how many it was given.

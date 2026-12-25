@@ -93,8 +93,8 @@ Permission: `read_structure`.
 | Actions | What they do |
 |---|---|
 | `projects_list`, `projects_list_lite`, `project_get` | The app's projects |
-| `project_context_summary`, `project_context_files` | What a project is, and its context files. README text needs `read_body` |
-| `project_nav_tree`, `project_nav_children`, `project_nav_path`, `folder_explanation`, `node_full_path` | Folders and items |
+| `project_context_summary`, `project_context_files` | What a project is, and its context files: the 80 main ones, with how many there are in all. README text needs `read_body` |
+| `project_nav_tree`, `project_nav_children`, `project_nav_path`, `folder_explanation`, `node_full_path` | Folders and items. `project_nav_path` gives the ids of a path. `project_nav_tree` gives a whole tree of up to 2,000 files and folders |
 | `project_git_status` | Git state |
 | `projects_location_check`, `project_location_check`, `watcher_status`, `recent_file_changes` | Where a project is now, and what changed lately |
 | `quick_open`, `search_documents`, `resolve_local_link` | Finding files. Without `read_body`, `search_documents` searches names only |
@@ -118,7 +118,7 @@ Permission: `read_body`, except where noted.
 | `file_preview` | What's inside a file |
 | `file_reveal` **?**, `allow_private_reads` **?** | A private file, once; a project's private files, for a while |
 | `file_edit_preview`, `editable_values`, `preview_value_edit`, `static_correction_check` | What an edit would change, and whether a file still parses |
-| `project_git_change_set`, `project_session_change_set`, `project_recap`, `project_review_ledger` | What changed in a project |
+| `project_git_change_set`, `project_session_change_set`, `project_recap`, `project_review_ledger` | What changed in a project. A long answer is shortened and says so. `filePath` asks for one file or one folder, and `entryId` for one saved review; an answer with a single file has it whole |
 | `project_review_checkpoint`, `project_review_checkpoints`, `mark_project_reviewed` **?** | Review marks (`read_structure`) |
 | `project_review_receipt_export` **?** | A review summary, saved as a new file |
 | `edit_snapshot_compare` | An old copy compared with the file now |
@@ -195,7 +195,7 @@ The ones that send text to an online AI ask the person each time; the previews s
 
 ### Conversations
 
-`sessions_visible` and `reveal_session_external` need `read_structure`; titles need `read_body`. `session_preview` and `session_change_set` need `read_body`.
+`sessions_visible` and `reveal_session_external` need `read_structure`; titles need `read_body`. `session_preview` and `session_change_set` need `read_body`. `sessions_visible` can list one project's conversations.
 
 ### Files outside the projects
 
@@ -249,6 +249,7 @@ An MCP client sees these tools, filtered by its permissions:
 - The `request_*` tools show only while **Let AI apps make changes** is on and Pause is off.
 - Every call is checked again when it arrives, so a tool a client still shows can be refused. A client that remembers the list must reconnect to see a change.
 - A call that Code Hangar has to carry out waits up to 90 seconds for the result. After that the answer says to follow it with `list_my_requests`.
+- Up to four reads are answered in the background, so a slow one doesn't hold up the next question. A change, or a fifth read, is answered in its turn, and what is asked after it waits.
 
 ## What never happens
 
@@ -273,6 +274,7 @@ Code Hangar can't control what an AI app does with what it read. An app with an 
 - A change that waited more than 2 minutes to be carried out expires. Requests filed before Code Hangar was last opened are refused. Permanent deletes and key requests keep waiting for the person.
 - When a request is carried out, the app's access, its projects and every check are read again. Access removed in between wins.
 - A project check runs for at most 120 seconds, with 2 GB of memory, 32 processes and 64 KB kept from each output.
+- An answer larger than 4 MB is left out, and the app is told to ask for less.
 - What an app does is recorded in Code Hangar: the app, the action, the outcome and the time, never file contents.
 
 The safety rules behind these limits are in [Security invariants](../SECURITY_INVARIANTS.md).

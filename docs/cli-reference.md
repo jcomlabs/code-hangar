@@ -18,7 +18,7 @@ A profile name has 1 to 32 characters: lowercase letters, digits and single hyph
 
 To change a profile's permissions or projects, use **Remove access** and pair it again. Pairing a name that is already paired is refused.
 
-The installer adds its own folder to the current account's `PATH`, never to the machine's. A terminal that was already open has to be opened again to find the command. Uninstalling removes only the entry the installer owns.
+The installer adds its own folder to the current account's `PATH`, never to the machine's. When it can't change that `PATH` safely, for example because it is very long, it keeps your entries, finishes installing and names the folder to add by hand (a silent install names nothing). A terminal that was already open has to be opened again to find the command. Uninstalling removes only the entry the installer owns.
 
 ## Where the credential is kept
 

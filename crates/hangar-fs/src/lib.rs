@@ -2082,8 +2082,8 @@ pub fn open_local_file_pinned_no_recall(path: &Path) -> io::Result<fs::File> {
     open_file_no_recall_with_sharing(path, FILE_SHARE_READ, false)
 }
 
-/// Open and pin a file another program is writing right now (an AI app's live
-/// conversation log). Writers are allowed, so the file can still grow, but it
+/// Open and pin a file another program may write at any moment (an AI app's
+/// conversation). Writers are allowed, so the file can still change, but it
 /// cannot be renamed, deleted or replaced until this handle is dropped: the
 /// path keeps naming the same file.
 #[cfg(windows)]

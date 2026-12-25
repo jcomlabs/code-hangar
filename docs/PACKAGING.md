@@ -25,7 +25,7 @@ The packaging scripts have no default action. Each run names exactly one mode. `
 ## What you need
 
 - Windows x64 and PowerShell 7.
-- The tools in [CONTRIBUTING.md](../CONTRIBUTING.md): Node, Rust and the Tauri prerequisites. Also Perl (for the encrypted database), the Visual C++ Build Tools and a complete Windows SDK.
+- The tools in [CONTRIBUTING.md](../CONTRIBUTING.md): Node, Rust and the Tauri prerequisites. Also Strawberry Perl and the NASM assembler it brings (for the encrypted database), the Visual C++ Build Tools and a complete Windows SDK.
 - npm and Cargo caches that already hold every locked package. Both are used offline.
 - Tauri's own copy of NSIS 3.11, in `tauri\NSIS` under `%LOCALAPPDATA%`.
 - The exact Microsoft WebView2 offline installer described in `scripts/release-inputs/webview2-x64.json`.
@@ -95,7 +95,7 @@ Both build phases start the same way:
 
 1. Take a lock, so only one packaging run uses this checkout.
 2. Refuse environment variables that could change the result, such as `RUSTFLAGS`, `NODE_OPTIONS`, `CC`, `LINK` or any `TAURI_*`, and any Cargo configuration file in effect.
-3. Hash the tools (Git, Node, Cargo, rustc, Perl, PowerShell) and hold them open. Node must have a valid signature.
+3. Hash the tools (Git, Node, Cargo, rustc, Perl, NASM, PowerShell) and hold them open. Node must have a valid signature.
 4. Require a clean commit, copy exactly that commit into the temporary folder, and check every file against its Git object.
 5. Install the npm packages offline, without their install scripts.
 6. Hash and hold the npm packages, the Cargo sources, the Rust toolchain, the C++ tools, the Windows SDK and NSIS. Child programs get a cleared environment.

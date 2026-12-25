@@ -2202,6 +2202,26 @@ fn db_projects(state: &AppState) -> Result<Vec<(i64, String)>, String> {
         .collect())
 }
 
+/// Where a project is now, as an AI app may know it. A folder that was moved into a project
+/// the app wasn't given is still "moved", without the path, which would name that project.
+fn location_for_app(
+    state: &AppState,
+    agent: &AutomationAgentSummary,
+    mut location: crate::ProjectLocation,
+) -> Result<crate::ProjectLocation, String> {
+    if let Some(new_path) = location.new_path.as_deref() {
+        let withheld = db_projects(state)?
+            .iter()
+            .filter(|(_, root)| crate::ai_requests::same_or_inside(new_path, root))
+            .max_by_key(|(_, root)| crate::ai_requests::path_key(root).len())
+            .is_some_and(|(id, _)| !agent.project_ids.contains(id));
+        if withheld {
+            location.new_path = None;
+        }
+    }
+    Ok(location)
+}
+
 /// A recovery-folder item an AI app may put back: it came from one of its projects.
 fn own_recovery_entry(
     state: &AppState,
@@ -4676,13 +4696,15 @@ fn run_action_now(
             let locations: Vec<_> = ids
                 .into_iter()
                 .filter_map(|id| crate::project_location_check(state, id).ok())
-                .collect();
+                .map(|location| location_for_app(state, agent, location))
+                .collect::<Result<_, _>>()?;
             to_value(locations)
         }
         "project_location_check" => {
             let args: ProjectArgs = parse_automation_params(args)?;
             ensure_automation_project(agent, args.project_id)?;
-            to_value(crate::project_location_check(state, args.project_id)?)
+            let location = crate::project_location_check(state, args.project_id)?;
+            to_value(location_for_app(state, agent, location)?)
         }
         "folder_explanation" => {
             let args: NavArgs = parse_automation_params(args)?;
@@ -6255,7 +6277,11 @@ fn run_action_now(
             let listed: Vec<Value> = sessions
                 .into_iter()
                 .take(args.limit.unwrap_or(MOST_FOUND).clamp(1, 500))
-                .map(|session| {
+                .map(|mut session| {
+                    // A conversation can span projects: the app gets the numbers of its own only.
+                    session
+                        .linked_registered_project_ids
+                        .retain(|id| agent.project_ids.contains(id));
                     json!({
                         "path": session.path,
                         "displayName": titles.then_some(session.display_name),
@@ -8084,6 +8110,50 @@ mod tests {
         std::fs::create_dir_all(at(r"mine\src")).unwrap();
         assert_eq!(readable(mine), ["whole", "inside"]);
         made_up_conversations::set(Vec::new());
+    }
+
+    /// A project moved into one the app wasn't given: the app learns that it moved, never where.
+    #[test]
+    fn a_project_moved_into_a_withheld_one_does_not_name_it() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = crate::AppState::memory().unwrap();
+        let at = |name: &str| {
+            let folder = workspace.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            folder.to_string_lossy().into_owned()
+        };
+        let [mine, theirs, inner] = ["mine", "theirs", r"theirs\inner"].map(|name| {
+            let root = crate::roots_add(&state, at(name)).unwrap();
+            let db = state.db().unwrap();
+            db.project_id_for_root_path(&root.path).unwrap().unwrap()
+        });
+        let told = |projects: &[i64], now: &str| {
+            let agent = AutomationAgentSummary {
+                project_ids: projects.to_vec(),
+                ..test_agent(1, "Test AI app")
+            };
+            let location = crate::ProjectLocation {
+                project_id: mine,
+                path: at("mine"),
+                status: "moved".to_string(),
+                new_path: Some(at(now)),
+            };
+            let location = location_for_app(&state, &agent, location).unwrap();
+            assert_eq!(location.status, "moved");
+            location.new_path
+        };
+        assert_eq!(
+            told(&[mine], r"elsewhere\mine"),
+            Some(at(r"elsewhere\mine"))
+        );
+        assert_eq!(told(&[mine], r"theirs\mine"), None);
+        assert_eq!(
+            told(&[mine, theirs], r"theirs\mine"),
+            Some(at(r"theirs\mine"))
+        );
+        // The deepest project that holds the place decides.
+        assert_eq!(told(&[mine, theirs], r"theirs\inner\mine"), None);
+        assert!(told(&[mine, inner], r"theirs\inner\mine").is_some());
     }
 
     /// Conversations: an app sees exactly what the person's conversation list shows, and its

@@ -184,8 +184,8 @@ impl NativePathAuthorizations {
     /// time, what they already asked for. No grant is recorded and nothing is remembered; the
     /// object is still pinned and re-verified, so a replaced or swapped file fails closed.
     pub fn authorize_session_store_file(&self, path: &str) -> Result<AuthorizedLocalPath, String> {
-        // A conversation going on right now is open for writing in its app: it is
-        // pinned with writers allowed, and still can't be renamed or replaced.
+        // The file is another app's, which may write it at any moment: it is pinned with
+        // writers allowed, and still can't be renamed or replaced.
         let requested = hangar_api::pin_session_store_file(path)?;
         if requested.is_directory() {
             return Err("This conversation reference is a folder, not a file.".into());

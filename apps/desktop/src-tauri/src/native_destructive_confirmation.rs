@@ -577,19 +577,17 @@ pub fn protected_file_reveal_message(facts: &hangar_api::FileRevealNativeFacts) 
 pub fn confirm_session_content_reveal(
     facts: &hangar_api::LocalPathAuthorizationFacts,
     reveal: bool,
-    max_bytes: Option<u64>,
     load_full: bool,
 ) -> Result<bool, String> {
     windows_yes_no(
         "Code Hangar: show this AI conversation?",
-        &session_content_reveal_message(facts, reveal, max_bytes, load_full),
+        &session_content_reveal_message(facts, reveal, load_full),
     )
 }
 
 pub fn session_content_reveal_message(
     facts: &hangar_api::LocalPathAuthorizationFacts,
     reveal: bool,
-    max_bytes: Option<u64>,
     load_full: bool,
 ) -> String {
     use std::fmt::Write;
@@ -602,12 +600,9 @@ pub fn session_content_reveal_message(
         let _ = write!(message, "\nSize: {}", size_text(bytes));
     }
     let shows = if load_full {
-        "the whole conversation".to_string()
+        "the whole conversation"
     } else {
-        max_bytes.map_or_else(
-            || "the first part".to_string(),
-            |bytes| format!("the first {}", size_text(bytes)),
-        )
+        "part of it"
     };
     let _ = write!(message, "\nShows: {shows}");
     message.push_str(if reveal {
@@ -615,7 +610,7 @@ pub fn session_content_reveal_message(
     } else {
         "\nSecrets such as keys: hidden"
     });
-    message.push_str("\n\nAI conversations can hold your prompts, code and private folder names.\n\nChoose Yes only if you just asked for this in Code Hangar. No shows only the usual first part, with secrets hidden.");
+    message.push_str("\n\nAI conversations can hold your prompts, code and private folder names.\n\nChoose Yes only if you just asked for this in Code Hangar. No leaves what you see now as it is.");
     message
 }
 

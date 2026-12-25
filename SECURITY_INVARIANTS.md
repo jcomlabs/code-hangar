@@ -91,6 +91,9 @@ payload, moves the exact old key by handle to a recovery name without replacing 
 promotes the verified new handle. Startup recovers an interrupted promotion before it opens the
 list. Predictable stale names, reparse points and hard links never receive key bytes.
 
+While the list is open, the key SQLCipher works out from it can be kept in memory beside it, so a
+save doesn't work it out again. It opens only that file and is never written.
+
 Only one opener at a time creates the key, settles an interrupted migration, migrates or sets up the
 list: `Db::open` holds an OS file lock on `<database>.open.lock` for all of it, because the desktop
 app and the connected-app server open the same list. A second opener waits: the connected-app server
@@ -168,7 +171,8 @@ without the AI Connector never does this.
 - Removal restores the earlier presence, text and type exactly. After an edit from outside, it
   removes only one unambiguous owned entry and keeps the value's current type.
 - An unsupported type, a duplicate owned entry, incomplete metadata or a receipt without both the
-  earlier and the owned type is left for the person to repair, never rewritten or guessed.
+  earlier and the owned type is left for the person to repair, never rewritten or guessed. The
+  installation still finishes, and says which folder to add unless it runs silently.
 
 An open request from File Explorer or the command line must:
 
@@ -1169,7 +1173,16 @@ records kept in the encrypted list.
 - Review records have secrets removed before they are stored, and leave out private paths, Protected
   Zones and paths that can't be proved inside the project. They are stored in the encrypted list
   with limits per entry and per project, and never hold an unredacted conversation. Each has a
-  BLAKE3 hash chained to the record before it; a record that fails the check is left out.
+  BLAKE3 hash chained to the record before it, read and written in one transaction so two readings
+  can't break the chain. If one record fails the check, none of that project's saved reviews are
+  shown. Records saved before this check existed are marked and not checked. An older copy of a
+  source is left out of the list when newer copies hold every change in it; it stays saved.
+- While Code Hangar is open, the What changed screen remembers in memory which tracked files were
+  unchanged and what each JSONL conversation file recorded, with secrets already hidden. It uses an
+  answer again only while Windows gives the same file, size, write time and change time, and never
+  for a file changed in the last two seconds. Mark as reviewed, an edit's question, Explain with AI,
+  a summary to share and every answer to an AI app don't use this memory. It is never written to
+  disk, and it is cleared when a project is removed and on Start over.
 - For Cursor only `edit_file_v2` records with a stored diff are used. Missing line numbers stay
   missing, and prose or unsupported activity never becomes an invented edit.
 

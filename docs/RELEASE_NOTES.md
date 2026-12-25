@@ -49,6 +49,9 @@ The installers first published with 0.1.3 were replaced later in December 2026. 
 - What a connected AI app can read, ask for and see about your other projects is held to tighter limits.
 - A file that was moved but couldn't be checked at its new place is still listed in Recovery.
 - Uninstalling one edition never deletes the data the other edition still uses.
+- Large lists of projects answer much faster: opening Code Hangar, Ctrl+K, cleanup checks, What changed and searches.
+- In What changed, an earlier copy of a conversation is no longer listed under Saved from earlier reviews when newer copies hold all its changes, so that list can be shorter than before. Nothing saved was deleted.
+- The first start after this update takes longer, once, while Code Hangar prepares its list for faster searches: about 10 seconds with a very large list on a fast PC, more on a slower one.
 - These documents describe what the app does more exactly.
 
 If you installed one of the first ones, run the new installer over it. Your data stays.

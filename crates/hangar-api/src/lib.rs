@@ -15209,8 +15209,8 @@ pub struct PinnedLocalUserPath {
     path: PathBuf,
     facts: LocalPathAuthorizationFacts,
     _handle: fs::File,
-    /// Another program is writing this file (a live conversation log): the pin keeps
-    /// the path on the same file, and its size is allowed to grow.
+    /// Another program may write this file (an AI app's conversation): the pin keeps the
+    /// path on the same file, and its size is allowed to change.
     written_meanwhile: bool,
 }
 
@@ -15419,49 +15419,37 @@ fn same_file_whatever_its_size(
         && left.readonly == right.readonly
 }
 
-/// Pin a conversation file from an AI app's own store before it is read. A conversation
-/// that is going on right now is held open for writing by its app, and the ordinary pin
-/// (readers only) can't be taken then; refusing it made What changed fail for every
-/// project with a live conversation. Such a file is pinned with writers allowed: it can
-/// grow, but it can't be renamed, deleted or replaced while the pin is held, so the path
-/// still names the file that was checked. Only a file in use by another program gets
-/// this; every other failure is the ordinary refusal.
+/// Pin a conversation file from an AI app's own store before it is read. The file belongs to
+/// another app, which may be writing it now or may be opened at any moment, even while Windows
+/// asks the person about it: that app must always be able to write its own conversations. So
+/// writers are allowed: the file can change, but it can't be renamed, deleted or replaced while
+/// the pin is held, and the path still names the file that was checked.
 pub fn pin_session_store_file(path: &str) -> Result<PinnedLocalUserPath, String> {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
     let checked = canonical_shell_path(path)?;
     let before = local_path_authorization_facts(&checked)?;
     if before.kind == "folder" {
         return pin_local_user_path(path);
     }
-    match hangar_fs::open_local_file_pinned_no_recall(&checked) {
-        Ok(handle) => {
-            drop(handle);
-            pin_local_user_path(path)
-        }
-        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
-            let handle = hangar_fs::open_local_file_pinned_while_written_no_recall(&checked)
-                .map_err(|_| {
-                    "Code Hangar could not pin this direct local file or folder. Nothing was opened."
-                        .to_string()
-                })?;
-            let after = local_path_authorization_facts(&checked)?;
-            if !same_file_whatever_its_size(&after, &before) {
-                return Err(
-                    "The local file or folder changed while it was being pinned. Nothing was opened."
-                        .to_string(),
-                );
-            }
-            let guard = PinnedLocalUserPath {
-                path: checked,
-                facts: after,
-                _handle: handle,
-                written_meanwhile: true,
-            };
-            guard.verify()?;
-            Ok(guard)
-        }
-        Err(_) => pin_local_user_path(path),
+    let handle =
+        hangar_fs::open_local_file_pinned_while_written_no_recall(&checked).map_err(|_| {
+            "Code Hangar could not pin this direct local file or folder. Nothing was opened."
+                .to_string()
+        })?;
+    let after = local_path_authorization_facts(&checked)?;
+    if !same_file_whatever_its_size(&after, &before) {
+        return Err(
+            "The local file or folder changed while it was being pinned. Nothing was opened."
+                .to_string(),
+        );
     }
+    let guard = PinnedLocalUserPath {
+        path: checked,
+        facts: after,
+        _handle: handle,
+        written_meanwhile: true,
+    };
+    guard.verify()?;
+    Ok(guard)
 }
 
 impl PinnedLocalDirectory {
@@ -21768,13 +21756,25 @@ mod tests {
         drop(pin);
         drop(writer);
 
-        // A file nobody is writing gets the ordinary readers-only pin.
+        // Nobody is writing it yet: its app can still be opened, and write, while the pin is
+        // held (a question in Windows can stay open for minutes).
         let quiet = pin_session_store_file(&text).unwrap();
-        assert!(std::fs::OpenOptions::new()
+        let mut opened_later = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
-            .is_err());
+            .unwrap();
+        opened_later.write_all(b" turn 3").unwrap();
+        opened_later.flush().unwrap();
+        quiet.verify().unwrap();
+        assert!(std::fs::rename(&path, &elsewhere).is_err());
+        drop(opened_later);
         drop(quiet);
+        // Put in the place of the checked file, another one is refused.
+        let before = local_path_authorization_facts(&path).unwrap();
+        std::fs::rename(&path, &elsewhere).unwrap();
+        std::fs::write(&path, b"turn 1 turn 2 turn 3").unwrap();
+        let swapped = local_path_authorization_facts(&path).unwrap();
+        assert!(!same_file_whatever_its_size(&swapped, &before));
     }
 
     #[cfg(windows)]
