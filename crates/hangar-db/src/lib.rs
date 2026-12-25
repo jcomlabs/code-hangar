@@ -1466,7 +1466,7 @@ impl Db {
         let cipher_key = self.connection_key.as_deref().ok_or_else(|| {
             DbError::FileRead("File-backed database is missing its SQLCipher key.".to_string())
         })?;
-        let conn = Connection::open(path.as_ref())?;
+        let mut conn = Connection::open(path.as_ref())?;
         configure_file_connection(&conn, cipher_key)?;
         // A scan runs in the background for minutes while the rest of Code Hangar keeps writing
         // (found projects, Recent file changes, AI app history, other projects' scans). Five
@@ -1474,6 +1474,10 @@ impl Db {
         // is busy" if one of those writes ran long; the scan waits its turn instead. Stop still
         // works during the wait (it interrupts the connection).
         conn.busy_timeout(SCAN_WRITER_BUSY_WAIT)?;
+        // It asks for its turn before it reads anything. A transaction that reads first and then
+        // finds another write going on is refused at once, without the wait above, and the folder
+        // would stay "not fully read" until someone scans it again.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         // Bounded 16 MB page cache so multi-million-row staged scan lookups stay fast
         // without scaling memory with folder size.
         let _ = conn.execute_batch("PRAGMA cache_size = -16384;");
@@ -32070,6 +32074,62 @@ mod tests {
             "it really waited"
         );
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_scan_finishes_although_something_else_writes_while_it_adds_up_sizes() {
+        let dir = tempdir().unwrap();
+        let db = Db::open(dir.path().join("hangar.sqlite3")).unwrap();
+        let root_dir = dir.path().join("project");
+        fs::create_dir_all(&root_dir).unwrap();
+        let file_path = root_dir.join("README.md");
+        fs::write(&file_path, "# Temporary").unwrap();
+        let root_path = root_dir.to_string_lossy().into_owned();
+        db.roots_add(&root_path).unwrap();
+        let mut writer = db.open_write_session().unwrap();
+        let project_id = writer.begin_root_scan(&root_path).unwrap();
+        writer
+            .persist_batch(
+                project_id,
+                &[scanned_fixture_for_path(&file_path, "README.md")],
+            )
+            .unwrap();
+
+        // Another write starts just before the sizes are added up and lasts a moment.
+        let (held, lock_taken) = std::sync::mpsc::channel();
+        let mut holder = None;
+        writer
+            .finish_root_scan_interruptible_with_progress(
+                project_id,
+                &root_path,
+                None,
+                true,
+                Arc::new(AtomicBool::new(false)),
+                |message| {
+                    if message.contains("adding up folder sizes") {
+                        let (other, held) = (db.clone(), held.clone());
+                        holder = Some(std::thread::spawn(move || {
+                            other
+                                .with_exactly_once_writer_for_test(|conn| {
+                                    conn.execute_batch("BEGIN IMMEDIATE")?;
+                                    held.send(()).unwrap();
+                                    std::thread::sleep(Duration::from_millis(400));
+                                    conn.execute_batch("COMMIT")?;
+                                    Ok(())
+                                })
+                                .unwrap();
+                        }));
+                        lock_taken.recv().unwrap();
+                    }
+                },
+            )
+            .unwrap();
+        holder.expect("the sizes were added up").join().unwrap();
+        db.with_read_conn(|conn| {
+            ensure_relationship_inputs_stable(conn)?;
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
