@@ -12,7 +12,7 @@ Code Hangar is a local-first Windows desktop app for finding, reading, reviewing
 - **Agents may turn Smart App Control off** whenever a test needs it, in a disposable Windows Sandbox or test VM, and must record in the test evidence that they did. This never applies to a user's PC, and nothing in the product may change it.
 - **Never run tests that link `hangar-api` with `--release`.** Those builds fail to compile on purpose: a release build has no guard against opening a real Windows question.
 - **Tests use invented data only**, in temporary folders, with the fake credential vault. Never real projects, conversations, names, paths or keys.
-- **English everywhere:** code, comments, tests, sample data and documents.
+- **English everywhere:** code, comments, tests, sample data, documents, file names and working notes, also the ones that are never committed.
 
 ## Editions and features
 

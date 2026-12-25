@@ -9,8 +9,8 @@ This is the first public version of Code Hangar. It is an early preview, for Win
 - Finds the projects your AI coding apps worked on, from the project lists and conversations those apps keep on your PC.
 - Shows what your AI tools changed since you last looked, with Git changes beside them.
 - Reads Markdown and code with plain-language notes, and lets you fix a file one change at a time, keeping the previous version.
-- Searches your project docs at once, and code, AI conversations or everything else in your projects when you ask.
-- Shows every folder on your drives in the Explorer, biggest first, with your projects in color. A drive is measured only when you ask.
+- Searches your project docs at once, and code, AI conversations, or the other text files and databases of your projects when you ask.
+- Shows the folders on your drives in the Explorer, biggest first, with your projects in color. A drive is measured only when you ask.
 - Helps you free up space, in your projects or in a folder outside them: back up, then delete; send to the Recycle Bin; or move to a recovery folder.
 - Puts back the files you moved to a recovery folder, or deletes them for good when you're sure.
 - In the AI Connector, explains code with an AI you choose and lets your AI apps work with Code Hangar, with your permission.
@@ -28,7 +28,7 @@ Choose **Code Hangar** if you want an app that never connects to the internet by
 
 ## Safety model
 
-Nothing in your files changes until you confirm it. The one exception is yours to turn on: with **Let AI apps make changes** on, a connected AI app can back up, edit and put back files of its projects without asking each time, and Code Hangar keeps the old text of what it edits. Every delete asks how: after a backup, to the Recycle Bin, or permanently with no copy, and you confirm the exact number of files. A delete leaves private and protected files (such as `.env` and keys) where they are unless you tick them for that delete, and it always leaves files another project uses and files that are open. Code Hangar never follows or deletes a link, such as a junction or symbolic link. Code Hangar only reads your Git repositories; it never changes them.
+Nothing in your files changes until you confirm it. The one exception is yours to turn on: with **Let AI apps make changes** on, a connected AI app can back up, edit and put back files of its projects without asking each time, and Code Hangar keeps the old text of what it edits. In Review & clean, a delete asks how: after a backup, to the Recycle Bin, or permanently with no copy, and you confirm the exact number of files. A delete leaves the private and protected files Code Hangar recognises (such as `.env` and keys) where they are unless you tick them for that delete; a move to a recovery folder, and the backup made for it, include them after a warning. A delete always leaves files another project uses and files that are open. Code Hangar never follows or deletes a link, such as a junction or symbolic link. Code Hangar only reads your Git repositories: it never commits, pushes or changes a branch. The one way to lose a project's Git history here is a cleanup where you tick **Include the Git history** yourself.
 
 ## Installing: Windows will warn you
 
@@ -49,7 +49,8 @@ The installers first published with 0.1.3 were replaced later in December 2026. 
 - What a connected AI app can read, ask for and see about your other projects is held to tighter limits.
 - A file that was moved but couldn't be checked at its new place is still listed in Recovery.
 - Uninstalling one edition never deletes the data the other edition still uses.
-- Large lists of projects answer much faster: opening Code Hangar, Ctrl+K, cleanup checks, What changed and searches.
+- Large lists of projects answer much faster: opening Code Hangar, Quick open (Ctrl+P), cleanup checks, What changed and searches.
+- A scan finishes even when another part of Code Hangar is saving at the same moment. Before, the folder could stay marked as not fully read until you scanned it again.
 - In What changed, an earlier copy of a conversation is no longer listed under Saved from earlier reviews when newer copies hold all its changes, so that list can be shorter than before. Nothing saved was deleted.
 - The first start after this update takes longer, once, while Code Hangar prepares its list for faster searches: about 10 seconds with a very large list on a fast PC, more on a slower one.
 - These documents describe what the app does more exactly.
@@ -76,9 +77,9 @@ Each installer you downloaded should show OK. To check one file by hand, run `Ge
 
 - **Windows only.** Projects inside WSL are found from Windows when you turn that option on. There's no Mac or Linux version yet. Work on a port starts when the "Mac and Linux" issue reaches 100 thumbs-up.
 - **Smart App Control blocks the installer.** On a Windows 11 PC with Smart App Control on, Windows refuses to run it, with no "Run anyway". Code Hangar can't be installed there until its releases are signed. Turning Smart App Control off usually can't be undone, so this isn't a suggestion to turn it off.
-- **Seeing Git changes needs Git for Windows installed.** Code Hangar only reads your repositories; it never changes them.
+- **Seeing Git changes needs Git for Windows installed.**
 - **Search inside files may miss Chinese, Japanese or Korean words** that sit inside a sentence in your project docs.
-- **Uninstalling: the "Delete the application data" box erases more than it says.** It is unticked by default. If you tick it, the uninstaller erases Code Hangar's project list, its Recovery records, the previous versions of files you edited in Code Hangar, and its backups of AI app project lists. Files in a recovery folder stay on disk, but Code Hangar can no longer put them back for you. Your project files and the backup and recovery folders you chose are not touched. This can't be undone, so leave the box unticked unless you want a clean slate.
+- **Uninstalling: the "Delete the application data" box erases more than it says.** It is unticked by default, and has no effect while the other edition is installed. If you tick it, the uninstaller erases Code Hangar's project list, its Recovery records, the previous versions of files you edited in Code Hangar, and its backups of AI app project lists. Files in a recovery folder stay on disk, but Code Hangar can no longer put them back for you. Your project files and the backup and recovery folders you chose are not touched. This can't be undone, so leave the box unticked unless you want a clean slate.
 - **Shrink needs room.** Shrinking Code Hangar's data file needs free disk space about the size of that file and a lot of memory, and can take several minutes. Code Hangar warns you before it starts but doesn't check the space for you yet. If a shrink fails, nothing is lost and the file stays as it was.
 - **Early preview.** Things may change before 1.0.
 - **No automatic updates and no telemetry.** Check the [Releases page](https://github.com/jcomlabs/code-hangar/releases) for new versions.

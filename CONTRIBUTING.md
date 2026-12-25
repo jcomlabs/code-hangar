@@ -18,8 +18,8 @@ welcome when they preserve its explicit privacy and safety boundaries.
 
 ## Local verification
 
-From a clean Windows checkout with Node 24, Rust stable, and the Tauri Windows
-prerequisites:
+From a clean Windows checkout with Node 24, Rust stable, the Tauri Windows
+prerequisites and Strawberry Perl (for the encrypted project list):
 
 ```powershell
 npm ci

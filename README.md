@@ -2,7 +2,7 @@
 
 **A glorified:**
 - **Markdown reader and editor**
-- **text search** through your docs, code, AI conversations, databases or any other text in your projects
+- **text search** through the docs, code, AI conversations, text files and databases of your projects
 - **explorer** for your AI projects
 - **cleaner** for what AI coding tools leave on your disk
 
@@ -23,32 +23,32 @@
 
 ## What it does
 
-1. **Read Markdown, in and out of your projects.** Markdown (`.md`) is the plain-text format AI tools and developers use for notes, READMEs and instructions such as `AGENTS.md` or `CLAUDE.md`. Every project's Markdown opens in a reader with rendered and source views, links between documents and a table of contents. Code Hangar can also open `.md` files from File Explorer ("Open with") and add an "Open in Code Hangar" entry for files and folders. A file that isn't in any project opens in the Viewer, which reads it without adding, scanning or remembering anything.
+1. **Read Markdown, in and out of your projects.** Markdown (`.md`) is the plain-text format AI tools and developers use for notes, READMEs and instructions such as `AGENTS.md` or `CLAUDE.md`. Every project's Markdown opens in a reader with rendered and source views, links between documents and a table of contents. Code Hangar can also open `.md` files from File Explorer ("Open with") and add an "Open in Code Hangar" entry for files and folders. A file that isn't in any project opens in the Viewer, which reads it without adding it to your projects or your searches.
 
-2. **Search inside everything.** Find words in your project docs instantly, then go as deep as you need: code files, every AI conversation on your PC however long it is, or every other text file and database in your projects. Folders that tools fill by themselves are left out unless you tick them in: installed libraries like node_modules, compiled output like target or build, and caches. Nothing in them is your own work, only copies of code that already exists elsewhere, so searching them mostly finds the same lines over and over and can make the search many times longer. Deep searches read your files live, run in the background with a Stop button, and never read private or protected files. Searching everything can take hours on a big disk, and Code Hangar tells you before it starts.
+2. **Search inside your projects.** Find words in your project docs instantly, then go as deep as you need: code files, the AI conversations Code Hangar can read, however long they are, or the other text files and databases of your projects. Folders that tools usually fill by themselves are left out unless you tick them in: installed libraries like node_modules, compiled output like target or build, and caches. They mostly hold copies of code that exists elsewhere, so searching them finds the same lines over and over and can make the search many times longer. If you keep work of your own in a folder with one of those names, tick it in. Deep searches read your files live, run in the background with a Stop button, and never read private or protected files. Searching everything can take hours on a big disk, and Code Hangar tells you before it starts. Very large searches have limits, listed in the [known issues](KNOWN_ISSUES.md).
 
-3. **Open your command-line AI tools in the right folder.** Pick the CLI you want for your project (Codex CLI, Claude Code CLI, OpenCode, Oh My Pi, Qwen Code or Kimi Code, or any command name you add yourself), and it opens in a command prompt that is already inside the project's folder, with no hunting for it in File Explorer. Windows asks you to confirm the first time for each tool, and again whenever the tool updates (you can turn that off).
+3. **Open your command-line AI tools in the right folder.** Pick the CLI you want for your project (Codex CLI, Claude Code CLI, OpenCode, Oh My Pi, Qwen Code or Kimi Code, or another one you add by its command name), and it opens in a command prompt that is already inside the project's folder, with no hunting for it in File Explorer. Windows asks you to confirm the first time for each tool in each project, and again whenever the tool updates (you can turn that off).
 
 4. **Clean up dead projects and folders, with guard rails.** Code Hangar only deletes what it has scanned and checked. A dead folder that isn't part of your projects can be scanned and added for the sole purpose of cleaning it up. A cleanup check shows what belongs only to that folder, what else uses it, and which files hold secrets such as passwords, keys and `.env` files. Then you choose:
    - **Back up, then delete:** copy the files to a folder you choose, even on another drive, then delete them.
    - **Send to the Recycle Bin.**
    - **Delete permanently, no backup.**
-   - **Move to a recovery folder:** nothing is deleted yet, and Recovery puts the files back in their place with one click, or deletes them for good later.
+   - **Move to a recovery folder:** made after a backup. Nothing is deleted yet: Recovery puts the files back in their place when you ask, or deletes them for good later.
 
-   Files with secrets stay where they are unless you tick them for that delete. Files other projects use, files that are open and everything in an `.ssh` folder always stay, and every step asks for your confirmation.
+   A delete leaves the files Code Hangar recognises as private where they are, unless you tick them for that delete. A backup made for a delete copies only the ones you ticked; a move to a recovery folder, and the backup made for it, include them after a warning. Files other projects use, files that are open and everything in an `.ssh` folder always stay, and every step asks for your confirmation.
 
 5. **See what your AI tools did.** Code Hangar finds your projects and their sessions: the conversations you had with each AI app about them (Claude Code, Codex/ChatGPT, Cursor, Antigravity, OpenCode, Oh My Pi and Hermes, also inside WSL when you turn that on). It then shows what changed since you last looked: files created, edited or removed, with the Git history beside them.
 
-   Seeing Git changes needs Git for Windows installed. Code Hangar only reads your repositories; it never changes them.
+   Seeing Git changes needs Git for Windows installed. Code Hangar only reads your repositories: it never commits, pushes or changes a branch. The one way to lose a project's Git history here is a cleanup where you tick **Include the Git history** yourself.
 
-6. **Read and fix code carefully.** Code is shown with highlighting and plain-language notes about what each file and folder is for. When something needs fixing, change one thing at a time: Code Hangar shows the exact change first and keeps the previous version, so you can always go back.
+6. **Read and fix code carefully.** Code is shown with highlighting and plain-language notes about what each file and folder is for. When something needs fixing, change one thing at a time: Code Hangar shows the exact change first and keeps the previous version until you delete it, so you can go back.
 
 ### What is never deleted
 
 - Anything you didn't add to your projects, scan, review and confirm.
 - Files another project uses, files that are open, and everything in an `.ssh` folder.
-- Files with secrets (`.env`, keys, passwords), unless you tick them for that one delete.
-- Anything, by an AI on its own: an AI app can only ask. Nothing is deleted until you say yes, and Windows shows you the exact list first.
+- Files Code Hangar recognises as private (such as `.env`, keys and password files), unless you tick them for that one delete.
+- Anything, by an AI on its own: an AI app can only ask. Nothing is deleted until you say yes in Windows, which shows what will be deleted and how many files that is.
 
 ### Opening files and folders
 
@@ -86,12 +86,12 @@ To connect an AI app, see [Connect your AI app](docs/connect-your-ai-app.md). To
 Connected AI apps (through MCP) and command-line AI tools (through `code-hangar`, a small command that comes with the AI Connector) can use Code Hangar much as you do, in the projects you give them: read and search them, including what's inside files, see what changed, run a cleanup check, scan, back up, edit files (the old version is kept), write notes and comments, and change most settings.
 
 Some things always wait for you:
-- Moving or deleting files, and deleting Code Hangar's own data: you confirm in Windows or in the request list, as you choose. A delete is asked twice.
-- Deleting for good from a recovery folder, or deleting a backup: an app can ask, and the request waits under **Permanent deletes AI apps asked for** until you decide.
-- Reading a private file, such as `.env`: Windows asks, naming the app and where the contents will go.
+- Moving or deleting files, and deleting Code Hangar's own data: Windows asks you, at once or after you open the request in the request list, as you choose.
+- Deleting for good from a recovery folder, or deleting a backup: an app can ask, and the request waits under **Permanent deletes AI apps asked for** until you decide. If you turn on **Let AI apps delete permanently (dangerous)**, Windows asks you about each one at once instead.
+- Reading a private file, such as `.env`: Windows asks, naming the app and where the contents will go. You can allow one file once, or a project's private files until you close Code Hangar's window. Files in `.ssh` folders stay hidden.
 - Running a program: Windows asks every time for tests or a build, and the first time for a command-line tool in a project. It warns that Code Hangar can't watch or undo what the program does.
 
-An AI tool can never change its own permissions, approve its own requests or change which AI Code Hangar uses, and Code Hangar never shows it a key. Changes stay off until you turn on "Let AI apps make changes", and "Pause all AI changes" stops everything at once. Every action is recorded in the activity log.
+An AI tool can never change its own permissions, approve its own requests or change which AI Code Hangar uses, and Code Hangar never shows it a key. Changes stay off until you turn on "Let AI apps make changes" (writing comments has its own switch), and "Pause all AI changes" stops both at once. Reading what you allowed goes on. Every action is recorded in the activity log.
 
 The link between the AI app and Code Hangar stays on your PC. What the app does with what it learns depends on the app and the AI model it uses.
 
@@ -102,11 +102,11 @@ To set it up, see [Connect your AI app](docs/connect-your-ai-app.md). For every 
 Cleanup is built to be hard to get wrong and easy to undo:
 
 - **Back up first, if you want.** "Back up, then delete" removes nothing until every file has a checked copy in the folder you chose, and that copy stays until you delete it yourself in Recovery. Deleting with no copy is a separate choice: you confirm it and the exact number of files.
-- **Undo when you need to.** Files moved to a recovery folder go back with one click from Recovery. Files sent to the Recycle Bin can be restored from Windows until it's emptied.
+- **Undo when you need to.** Files moved to a recovery folder go back from Recovery, after you confirm in Windows. Files sent to the Recycle Bin can be restored from Windows until it's emptied.
 - **Checked again just before.** Right before deleting, every file must still be the same file you reviewed: same size, same date, same content. Files another project uses and files that are open always stay, and private files stay unless you ticked them. A delete leaves links and online-only files where they are; a backup or a move refuses a list that has them.
-- **Deleting for good is never hidden.** Recovery shows what can be deleted for good. Each batch is confirmed on its own, and Code Hangar keeps a safety archive of what it deletes, as proof: it can't put files back from it for you. Anything it can't handle stays in Recovery with the reason.
+- **Deleting for good is never hidden.** Recovery shows what can be deleted for good. Each batch is confirmed on its own, and Code Hangar keeps a safety archive of what it deletes from a recovery folder, as proof: it can't put files back from it for you. Deleting a backup has its own confirmation, has no archive, and can remove your last copy. Anything it can't handle stays in Recovery with the reason.
 - **Honest about disk space.** Code Hangar tells you how much space you'll get back on each drive, and suggests keeping the safety archive on another drive for big cleanups.
-- **Recorded if interrupted.** Every step is written down first. If your PC or the app stops halfway through a move, Code Hangar settles it or puts it back the next time it opens. It never continues a delete on its own: it shows you what was deleted and what wasn't.
+- **Recorded if interrupted.** Every step of a move or a delete is written down first. If your PC or the app stops halfway through a move, Code Hangar checks what happened the next time it opens, and puts the files back when it can prove that's safe. Anything it isn't sure about stays listed for you to look at. It never continues a delete on its own: it shows you what was deleted and what wasn't.
 
 These guarantees are checked by a set of tests that try to break them (crashes, interrupted restores, name clashes, missing copies) before every release.
 
@@ -116,9 +116,9 @@ Code Hangar is local-first by design:
 
 - **No account and no telemetry.** Code Hangar (without the AI Connector) has no internet code of its own: no updates, no reports, no online help. Project checks and command-line tools you choose to run are your own programs and may use the internet. In the AI Connector, Code Hangar connects only to the AI services you set up, and only when you ask it to.
 - **Encrypted on your disk.** Code Hangar's list of your projects is stored encrypted, with a key tied to your Windows account.
-- **Secrets stay hidden.** Passwords, keys, `.env` files and other private files are never shown, searched or sent to an AI unless you choose to reveal one.
-- **Support files carry no personal data.** The diagnostics file you can send for help holds only version and safety facts and totals: never project or file names, paths, conversations, code, keys or settings.
-- **Every delete needs your yes.** Each delete is confirmed for the exact list and number of files you reviewed. An AI app can only ask: nothing is deleted until you say yes, and Windows shows you the exact list first.
+- **Private files stay hidden.** The files Code Hangar recognises as private, such as `.env` and key files, aren't shown, searched or sent to an AI unless you choose to reveal them, and a request to an AI stops when a secret is found in it. It can miss one, so read the request before you send it.
+- **Support files carry no personal data.** The diagnostics file you can send for help holds versions, safety facts, start times, totals, the state of each AI app reader and your PC's processor threads and memory: never project or file names, paths, conversations, code or keys.
+- **Every delete needs your yes.** Each delete is tied to the exact list and number of files you reviewed. An AI app can only ask: nothing is deleted until you say yes in Windows.
 
 See [`SECURITY.md`](SECURITY.md) and [`SECURITY_INVARIANTS.md`](SECURITY_INVARIANTS.md) for the full security model.
 
@@ -133,7 +133,7 @@ Both editions use the same encrypted data, so you can install either, or both, a
 
 **Windows will warn you.** The installers are not signed with a paid certificate yet, so Windows shows "Windows protected your PC". Choose **More info**, then **Run anyway**. When Code Hangar asks for permission to delete files for good, Windows shows "Unknown publisher"; that's expected. If Smart App Control is on, Windows blocks the installer with no "Run anyway", so Code Hangar can't be installed on that PC until its releases are signed; see [Known issues](KNOWN_ISSUES.md).
 
-**Check your download.** Each release comes with a `SHA256SUMS` file. In PowerShell, run `Get-FileHash '.\Code-Hangar_x.y.z_x64-setup.exe' -Algorithm SHA256` and compare the result with the line for that file. If you'd rather not trust a download at all, [build it from source](#build-from-source).
+**Check your download.** Each release comes with a `SHA256SUMS` file. In PowerShell, run `Get-FileHash '.\Code-Hangar_0.1.3_x64-setup.exe' -Algorithm SHA256`, with the name of the file you downloaded, and compare the result with the line for that file. If you'd rather not trust a download at all, [build it from source](#build-from-source).
 
 Each installer asks whether to add Code Hangar to **Open with** for Markdown files (`.md`, `.markdown`, `.mdx`), and whether to add **Open in Code Hangar** for text files and folders. Both are optional and can be changed later in **Settings › System › Windows and File Explorer**. Windows doesn't let an installer choose your default app, so if you say yes to Markdown, Code Hangar opens Windows' Default Apps and the final choice is yours.
 
@@ -145,7 +145,7 @@ Each installer asks whether to add Code Hangar to **Open with** for Markdown fil
 
 ## Build from source
 
-Requires Windows, Rust stable, Node 24 and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Requires Windows, Rust stable, Node 24, the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) and [Strawberry Perl](https://strawberryperl.com/), which the encrypted project list needs to build.
 
 ```powershell
 npm ci
@@ -153,7 +153,7 @@ cd apps/desktop
 npx tauri build --no-bundle --features mutation -- --locked
 ```
 
-The program is `target\release\code-hangar-desktop.exe`: Code Hangar without an installer. In a build of your own, **Delete permanently** in Recovery doesn't work, because it runs only in a signed release. [`docs/PACKAGING.md`](docs/PACKAGING.md) explains how the AI Connector and both installers are built.
+The program is `code-hangar-desktop.exe` in the repository's own `target\release` folder: Code Hangar without an installer. In a build of your own, **Delete permanently** in Recovery doesn't work, because it runs only in a signed release. [`docs/PACKAGING.md`](docs/PACKAGING.md) explains how the AI Connector and both installers are built.
 
 ## Development
 

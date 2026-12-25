@@ -22,15 +22,19 @@ will be acknowledged and triaged as promptly as possible.
   provider endpoint configured by the user.
 - MCP uses a local child-process channel. One-click Connect grants every scope for
   the projects the person chose, file contents included; private and protected
-  files stay hidden unless the person says yes in a Windows question. Reversible
-  changes run only while "Let AI apps make changes" is on and "Pause all AI
-  changes" is off. Every call is project- and scope-gated and audited.
-- Protected Zones, credential material, and detected secrets are excluded from
-  preview/search and blocked before AI requests.
+  files stay hidden unless the person says yes in a Windows question, for one file
+  or for a project until the window is closed. Reversible changes run only while
+  "Let AI apps make changes" is on, comments only while their own switch is on,
+  and neither while "Pause all AI changes" is on. Every call is project- and
+  scope-gated and audited.
+- Protected Zones and recognised credential files are excluded from preview and
+  search. Detected secrets are hidden in what is shown and block an AI request.
+  Detection can miss a secret.
 - Fresh, exact confirmation is a mandatory safety boundary. Recovery's permanent
-  removal also requires a verified recovery archive, which it keeps. Review &
-  clean's Delete… offers back up then delete, sending to the Windows Recycle Bin,
-  or an explicitly acknowledged delete with no backup. Permanent removal is
+  removal also requires a verified recovery archive, which it keeps; deleting a
+  backup has its own confirmation and makes no archive. Review & clean's Delete…
+  offers back up then delete, sending to the Windows Recycle Bin, or an
+  explicitly acknowledged delete with no backup. Permanent removal is
   never automatic: Recovery's Delete permanently and Review & clean's Delete…
   each need a fresh, exact-count confirmation by the person. A connected AI app
   can only ask. Its move and delete requests wait for the person's confirmation
